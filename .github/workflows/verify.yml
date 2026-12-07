@@ -278,6 +278,7 @@ jobs:
           set -o pipefail
           box=.#nixosConfigurations.yolobox.config
           test "$($NIX_EVAL --json "$box.boot.kernel.sysctl.\"kernel.io_uring_disabled\"")" = 2
+          test "$($NIX_EVAL --raw "$box.boot.kernel.sysctl.\"net.ipv4.ip_local_port_range\"")" = "10240 32767"
           $NIX_EVAL --json "$box.boot.extraModprobeConfig" | grep -F 'install bluetooth '
           # The net/sched modules stay blocked and the default qdisc does not.
           for module in cls_u32 act_gact sch_netem; do
