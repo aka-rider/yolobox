@@ -97,14 +97,14 @@ This file is for whoever changes the repo: where things live, how to check a cha
 
 ```sh
 python3 -m unittest discover -s tests        # CI runs 3.9 and the newest 3.x
-uvx ruff@0.17.2 check . && uvx ruff@0.17.2 format --check .
+uvx ruff@0.17.6 check . && uvx ruff@0.17.6 format --check .
 shellcheck <the list in verify.yml's "Shellcheck every tracked shell script" step>
 YOLOBOX_USERNAME=$(id -un) YOLOBOX_FLAKE_REF=github:aka-rider/yolobox/ci nix eval --impure --eval-system x86_64-linux --raw .#nixosConfigurations.yolobox.config.system.build.toplevel.drvPath   # and aarch64-linux
 ```
 
 - There is no `nix flake check`. The flake has no `checks` output, so it would only evaluate the box's toplevel for one guest system and `yo`'s package as a derivation, both less than CI's eval job does: it evaluates the toplevel for both guest systems, checks its settings on each, and builds `yo` and the shellchecked scripts.
 
-- `ruff.toml` pins `required-version`, `verify.yml` installs the same version, and ruff refuses to run on any other. The guest's nixpkgs ruff is older and formats differently. Without uv, use a throwaway venv: `python3 -m venv /tmp/ruff && /tmp/ruff/bin/pip install ruff==0.17.2`. To bump it, change `ruff.toml`, `verify.yml` and this file together.
+- `ruff.toml` pins `required-version`, `verify.yml` installs the same version, and ruff refuses to run on any other. The guest's nixpkgs ruff is older and formats differently. Without uv, use a throwaway venv: `python3 -m venv /tmp/ruff && /tmp/ruff/bin/pip install ruff==0.17.6`. To bump it, change `ruff.toml`, `verify.yml` and this file together.
 - The pinned shellcheck is shellcheck-py 0.11.0.1, as in `verify.yml`, and it installs on any host with pip: `python3 -m venv /tmp/sc && /tmp/sc/bin/pip install shellcheck-py==0.11.0.1`, then run `/tmp/sc/bin/shellcheck`.
 - Python 3.9 is the floor because the Mac's Xcode Python is 3.9.
 - CI runs the suite with `YOLOBOX_FORBID_SKIP=1`, where a test that skips although its tool is on `PATH` fails. Leave it unset on a Mac: its BSD `find` and `stat` are on `PATH` but are not the GNU tools those tests need.
