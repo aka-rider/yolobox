@@ -3647,7 +3647,9 @@ class BrokerStub:
                 handler.send_response(status)
                 handler.send_header("Content-Length", str(len(body)))
                 handler.end_headers()
-                handler.wfile.write(body)
+                # With no body the client may close right after the headers.
+                if body:
+                    handler.wfile.write(body)
 
             def address_string(handler):
                 return "unix"
