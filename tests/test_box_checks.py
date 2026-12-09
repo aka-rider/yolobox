@@ -17,6 +17,7 @@ Tools whose absence skips the module: GNU find (`-printf`) and GNU stat (`-c`).
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import unittest
 
@@ -420,14 +421,111 @@ class BoxCheck(ShellCase):
 
     # -- the 1Password proxy, sshd, containers ---------------------------
 
-    def proxy(self, protect_system="strict", private_network="yes", keys_rc=0):
+    def proxy(
+        self, protect_system="strict", private_network="yes", keys_rc=0, keys_out=""
+    ):
         self.fake(
             "systemctl",
             "#!/bin/sh\n"
             'printf "ProtectSystem=%s\\nProtectHome=yes\\nPrivateNetwork=%s\\nRestrictAddressFamilies=AF_UNIX\\n"\n'
             % (protect_system, private_network),
         )
-        self.fake("ssh-add", "#!/bin/sh\nexit %d\n" % keys_rc)
+        self.fake(
+            "ssh-add",
+            "#!/bin/sh\nprintf '%%s\\n' %s\nexit %d\n"
+            % (shlex.quote(keys_out), keys_rc),
+        )
+
+    NO_IDENTITIES = "The agent has no identities."
+
+    def test_an_agent_with_no_keys_passes_only_when_it_says_so(self):
+        self.proxy(keys_rc=1, keys_out=self.NO_IDENTITIES)
+        self.assert_passes(self.run_check("check_proxy_confined"))
+
+    def test_an_exit_1_that_is_not_an_empty_agent_fails(self):
+        self.proxy(keys_rc=1, keys_out="ssh-add: error: something else broke")
+        self.assert_fail(
+            self.run_check("check_proxy_confined"),
+            "ssh-add -L through the confined yolobox-op-agent.service exited 1 "
+            "without saying the agent has no identities",
+        )
+
+    # -- the proxy sockets start by themselves --------------------------
+
+    PROXY_UNITS = (
+        ("yolobox-op-agent", "YOLOBOX_OP_GUEST_SOCK"),
+        ("yolobox-aws-broker", "YOLOBOX_AWS_BROKER_GUEST_SOCK"),
+    )
+
+    def forwards(self, present, states):
+        """Forwarded sockets under the scratch directory: a listening socket
+        for each unit in `present`, none for the rest. `states` maps a unit
+        name, `<proxy>.path` or `<proxy>.socket`, to the ActiveState the fake
+        systemctl prints; a unit it does not list prints inactive."""
+        overrides = {}
+        for name, fact in self.PROXY_UNITS:
+            path = str(self.tmp / (name[len("yolobox-") :] + ".sock"))
+            overrides[fact] = path
+            if name in present:
+                server = socket.socket(socket.AF_UNIX)
+                self.addCleanup(server.close)
+                server.bind(path)
+        self.write_facts(dict(FACTS, **overrides))
+        cases = "".join(
+            "%s) echo %s ;;\n" % (unit, state) for unit, state in states.items()
+        )
+        self.fake(
+            "systemctl",
+            "#!/bin/sh\ncase $5 in\n%s*) echo inactive ;;\nesac\n" % cases,
+        )
+
+    def all_active(self):
+        return {
+            "%s.%s" % (name, kind): "active"
+            for name, _ in self.PROXY_UNITS
+            for kind in ("path", "socket")
+        }
+
+    def test_a_proxy_socket_that_nothing_started_fails_beside_its_forward(self):
+        for name, _ in self.PROXY_UNITS:
+            with self.subTest(unit=name):
+                self.forwards(
+                    present=[name],
+                    states=dict(self.all_active(), **{name + ".socket": "inactive"}),
+                )
+                self.assert_fail(
+                    self.run_check("check_proxy_sockets_start"),
+                    "%s exists but %s.socket is inactive: nothing started it"
+                    % (self.tmp / (name[len("yolobox-") :] + ".sock"), name),
+                )
+
+    def test_a_path_unit_that_is_not_active_fails(self):
+        for name, _ in self.PROXY_UNITS:
+            with self.subTest(unit=name):
+                self.forwards(
+                    present=[],
+                    states=dict(self.all_active(), **{name + ".path": "failed"}),
+                )
+                self.assert_fail(
+                    self.run_check("check_proxy_sockets_start"),
+                    "%s.path is failed" % name,
+                )
+
+    def test_a_socket_with_no_forward_to_wait_for_may_be_inactive(self):
+        self.forwards(
+            present=[],
+            states={
+                "yolobox-op-agent.path": "active",
+                "yolobox-aws-broker.path": "active",
+            },
+        )
+        self.assert_passes(self.run_check("check_proxy_sockets_start"))
+
+    def test_sockets_started_beside_their_forwards_pass(self):
+        self.forwards(
+            present=[name for name, _ in self.PROXY_UNITS], states=self.all_active()
+        )
+        self.assert_passes(self.run_check("check_proxy_sockets_start"))
 
     def test_a_proxy_with_a_network_fails(self):
         self.proxy(private_network="no")

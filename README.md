@@ -50,7 +50,7 @@ exit
 `yo bootstrap` offers to add one line at the top of `~/.ssh/config`, above any `Host` or `Match` line. It serves every machine on both kinds of host:
 
 ```
-Include ~/.local/state/yolobox/instances/*/ssh.config ~/.lima/*/ssh.config
+Include ~/.local/state/yolobox/instances/*/user.ssh.config ~/.lima/*/user.ssh.config
 ```
 
 The first bootstrap encrypts the disk in place. That can take many minutes on a large disk, and the first few must not be interrupted. If it is interrupted anyway, run `yo destroy --yes && yo bootstrap`.
@@ -97,7 +97,7 @@ yo cp -- -odd.txt :                 # a name that starts with -
 
 `yo cp` never uploads a symlink, and a download never lands `.git`, `.envrc`, `.vscode` or similar control files on the host: the agent wrote them, and your tools would run them as you. A download also skips `node_modules` and `.venv`, and `target` and `.next` where a `Cargo.toml` or `package.json` sits beside them; it names each skipped path. A `target` with no `Cargo.toml` may hold code, so it is copied.
 
-`yo ssh`, `yo enter`, `yo cp`, `yo code` and `yo zed` still run when a forward cannot be set up or is down; they print a warning naming each one that is not up. `yo ssh` is the way into a box whose forwards are broken. The VM's 1Password and AWS sockets start only after `yo` has made their forwards, so after a VM reboot they are inactive until the next `yo` command; `yo status` says so.
+`yo ssh`, `yo enter`, `yo cp`, `yo code` and `yo zed` still run when a forward cannot be set up or is down; they print a warning naming each one that is not up. `yo ssh` is the way into a box whose forwards are broken. The VM's 1Password and AWS sockets start by themselves (a systemd path unit in the VM watches for the forward) once their forwards exist. The box's ssh config that `~/.ssh/config` includes, a file `yo` keeps on your host, makes `yo` set the forwards up before any ssh to the box (a herdr pane, an editor, a bare `ssh lima-yolobox`), so when `yo`'s own connection to the box has died while the box keeps running (the host slept, the network dropped), 1Password is back with the first connection. After a VM reboot an encrypted box waits in its initrd until `yo up` unlocks it, and `yo up` sets the forwards up again. The AWS credentials come back only with the next `yo` command that opens a session (`yo ssh`, `enter`, `cp`, `code`, `zed`) or `yo up`, which starts the credential broker. On a Linux host that first connection may ask 1Password once to approve the `yolobox-operator` key, because it opens `yo`'s own login to the box again. When another `yo` command is working on the box (`yo up`, `yo destroy`), the connection leaves the forwards to it. A socket that stays inactive has no forward, and `yo status` says so. When 1Password is locked, `yo` and `yo status` say `1Password lists no key — unlock 1Password`.
 
 On a Mac, VM ports 1024 to 49151 are mirrored onto the host's `localhost`, except a few fixed login-callback ports such as 8085. A service listening on `127.0.0.1` or on all addresses in the VM is mirrored. On Linux nothing is mapped until `yo port` opens it.
 
@@ -144,13 +144,19 @@ A mesh VPN such as Tailscale or WireGuard is not part of the box. Add one in `/e
 
 ## Upgrading
 
-A new `yo` is used with a box it built itself. When `yo status` reports that the box's version differs, run `yo bootstrap`. A `yo` run from a checkout has no version and reports no drift. A major release recreates the box: push your work out, then `yo destroy --yes && yo bootstrap`. The next one, v2, must: its `yo` offers the passphrase only to an initrd whose banner says `yolobox-initrd`, and a box built before it has an initrd that does not. Such a box keeps running until it stops; after that, v2's `yo up` takes its initrd for the seed image's sshd, asks it for your login alone for 600 s, and then ends with:
+A new `yo` is used with a box it built itself. When `yo status` reports that the box's version differs, run `yo bootstrap`. A `yo` run from a checkout has no version and reports no drift. A release can recreate the box, and its release note says so: push your work out before you upgrade, while the old box still runs, then run `yo destroy --yes && yo bootstrap` with the new `yo`. Your data lives in git, not in the box.
+
+The next one, 2.1.0, must recreate it. A box an older `yo` built has no units that start its 1Password and AWS sockets once their forwards exist, and the new `yo` no longer starts those sockets itself. On such a box the 1Password socket never starts, and `yo up` cannot start it either; `yo status` and `yo up` say so and name the recreate.
+
+2.1.0 also changes the line for `~/.ssh/config`. Delete the old line, which ends in `*/ssh.config`, and put this one at the top, above any `Host` or `Match` line:
 
 ```
-yo: yolobox did not let the operator in within 600 s of lima reporting it Running; the last attempt on 127.0.0.1:60022: its unmarked sshd (the seed image's stage 2) sent its banner and was asked for the operator: refused (ssh said: you@127.0.0.1: Permission denied (publickey).) — an unmarked sshd that keeps refusing the operator is a seed image whose key never landed; recreate it: yo destroy --yes && yo bootstrap
+Include ~/.local/state/yolobox/instances/*/user.ssh.config ~/.lima/*/user.ssh.config
 ```
 
-So recreate it before you upgrade, while it still runs and you can push your work out. Your data lives in git, not in the box.
+While the old line is still there, `yo code`, `yo zed` and `yo bootstrap` name both lines and change nothing. When `yo`'s own connection to a running box has died, the 1Password forward comes back with the first ssh to the box, with no `yo` command; after a VM reboot, `yo up` brings it back.
+
+That works because every ssh that reads `~/.ssh/config` for one of the box's names runs `yo _ensure-forwards` first, `ssh -G` and `ssh -O` included. While the connection is alive, each run costs one login over it and two forward requests, so an editor that resolves the host with `ssh -G` again and again pays that each time. It also means a typed `ssh -O exit lima-yolobox` first reopens the connection it is about to close. To close it without the hook, read `yo`'s own file, which has none: `ssh -F ~/.lima/yolobox/yo.ssh.config -O exit lima-yolobox` on a Mac, and the same with `~/.local/state/yolobox/instances/yolobox/yo.ssh.config` on Linux.
 
 ## When something breaks
 

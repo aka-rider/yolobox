@@ -176,9 +176,11 @@ class NoBanner(Exception):
 SSH_IDENTIFICATION_RE = re.compile(r"SSH-2\.0-\S+(?: .*)?")
 
 
-def endpoint_kind(endpoint: SshFacts) -> Banner:
+def endpoint_kind(port: int) -> Banner:
+    """Which sshd answers on the box's port of the host's loopback, read off
+    its banner."""
     try:
-        line = ssh_banner(endpoint)
+        line = ssh_banner(port)
     except NoBanner as absent:
         return Banner(Endpoint.NONE, str(absent))
     return Banner(banner_kind(line), line)
@@ -195,6 +197,11 @@ def banner_kind(line: str) -> Endpoint:
     if INITRD_SSH_BANNER_MARK in words:
         return Endpoint.INITRD
     return Endpoint.UNMARKED
+
+
+def waiting_in_initrd() -> str:
+    """The phrase for a box whose initrd asks for the passphrase."""
+    return "%s is in its initrd, waiting for the passphrase" % state.box.name
 
 
 def unknown_banner_error(banner: Banner) -> YoError:
@@ -232,7 +239,7 @@ def initrd_endpoint(held: state.HeldBox) -> Union[InitrdEndpoint, Banner]:
     was read. The facts are read once, so the listener checked is the one ssh
     then dials."""
     facts = sshx.proved_ssh_facts()
-    banner = endpoint_kind(facts)
+    banner = endpoint_kind(facts.port)
     if banner.kind is Endpoint.INITRD:
         return InitrdEndpoint(INITRD_ENDPOINT_KEY, facts)
     return banner
@@ -279,12 +286,12 @@ class Stage(NamedTuple):
     said: str
 
 
-def ssh_banner(endpoint: SshFacts) -> str:
+def ssh_banner(port: int) -> str:
     """The identification line the sshd on the box's port sends before any
     login. Reading it authenticates as nobody. NoBanner names what came
     instead of a line: a refused or reset connection, silence until the
     deadline, or a close."""
-    host, port = LOOPBACK, endpoint.port
+    host = LOOPBACK
     timeout = sshconfig.SSH_CONNECT_TIMEOUT_SECONDS
     deadline = time.monotonic() + timeout
     banner = b""
@@ -327,7 +334,7 @@ def boot_stage(held: state.HeldBox) -> Stage:
     ssh against the initrd's per-boot host key would print REMOTE HOST
     IDENTIFICATION HAS CHANGED."""
     endpoint = state.driver().ssh_facts()
-    banner = endpoint_kind(endpoint)
+    banner = endpoint_kind(endpoint.port)
     if banner.kind is Endpoint.INITRD:
         gate = initrd_endpoint(held)
         if isinstance(gate, InitrdEndpoint):
@@ -659,7 +666,7 @@ def unlock_disk(held: state.HeldBox, passphrase: Callable[[], bytes]) -> None:
         # initrd's banner; any other sshd is asked for the operator and nothing
         # else, so neither a stage 2 nor the seed image ever sees root.
         endpoint = state.driver().ssh_facts()
-        banner = endpoint_kind(endpoint)
+        banner = endpoint_kind(endpoint.port)
         if banner.kind is Endpoint.UNKNOWN:
             raise unknown_banner_error(banner)
         if banner.kind is Endpoint.NONE:

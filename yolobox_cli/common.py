@@ -87,23 +87,38 @@ def held_flock(
 ) -> Iterator[None]:
     """Hold an exclusive flock on `path`, created private (its directory too)
     when missing. A held lock raises LockBusy with `wait` False; with `wait`
-    True, `on_wait` is called once before this blocks on it.
+    True, `on_wait` is called before this first blocks on it, and never again.
 
-    The lock file is never deleted: a process blocked in `flock` holds the old
-    inode, so with the file unlinked under it the next one would create and
-    lock a fresh file, and the two would hold "the" lock at once.
+    The holder may delete the file while it holds the lock (a box's own lock at
+    its destroy). A process blocked in `flock` then wakes holding the old inode,
+    and the next one would create and lock a fresh file: two holders of "the"
+    lock. So every lock, once taken, checks that `path` still names the file it
+    locked, and starts over on the new one when it does not.
     """
     os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
-    try:
+    say_wait = on_wait
+    while True:
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            if not wait:
-                raise LockBusy()
-            if on_wait is not None:
-                on_wait()
-            fcntl.flock(fd, fcntl.LOCK_EX)
-        yield
-    finally:
-        os.close(fd)  # closing the descriptor drops the lock
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if not wait:
+                    raise LockBusy()
+                if say_wait is not None:
+                    say_wait()
+                    say_wait = None
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            if names_file(path, fd):
+                yield
+                return
+        finally:
+            os.close(fd)  # closing the descriptor drops the lock
+
+
+def names_file(path: str, fd: int) -> bool:
+    """Whether `path` is the file `fd` holds open, not one deleted since."""
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path, follow_symlinks=False))
+    except FileNotFoundError:
+        return False

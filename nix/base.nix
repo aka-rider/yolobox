@@ -3,12 +3,26 @@ let
   opProxy = { name, listen, target }: {
     systemd.sockets.${name} = {
       description = "Agent-owned socket proxied to the operator's ${name} forward";
-      # Wanted by no target: yo starts it once the forward it proxies exists.
+      # Wanted by no target: the path unit below starts it once the forward it
+      # proxies exists. A socket that accepts earlier lets a boot-time client
+      # fail in the proxy.
       socketConfig = {
         ListenStream = listen;
         SocketUser = facts.agent_user;
         SocketGroup = "users";
         SocketMode = "0600";
+      };
+    };
+    # PathExists fires when the forward appears while this unit waits, and the
+    # unit waits again whenever the socket stops. The socket stays up across a
+    # forward that goes and comes back: the proxy connects per client, so a
+    # client fails while the forward is gone and works once it is back.
+    systemd.paths.${name} = {
+      description = "Start the ${name} socket once its forward exists";
+      wantedBy = [ "paths.target" ];
+      pathConfig = {
+        PathExists = target;
+        Unit = "${name}.socket";
       };
     };
     systemd.services.${name} = {
@@ -236,6 +250,13 @@ in
   };
 
   services.openssh.enable = true;
+  # Exactly the host key types yo pins (facts.json ssh_host_key_types). nixpkgs
+  # adds a type to this option's default when OpenSSH does (mldsa44-ed25519,
+  # 10.6), and a key yo does not pin is one its fetch must refuse.
+  services.openssh.hostKeys = map (type: {
+    inherit type;
+    path = "/etc/ssh/ssh_host_${type}_key";
+  } // lib.optionalAttrs (type == "rsa") { bits = 4096; }) facts.ssh_host_key_types;
   # Lima's hostagent waits for, and forwards to, the guest's ssh port on
   # 192.168.5.15 (enp0s1, lima's NAT network, unreachable from the LAN), so that
   # is the only port open there.
@@ -309,6 +330,10 @@ in
   ];
 
   environment.localBinInPath = true;
+
+  # Without a terminfo entry, set-environment prints "can't find terminal
+  # definition" at every login from Ghostty, kitty, WezTerm, foot or alacritty.
+  environment.enableAllTerminfo = true;
 
   environment.extraInit = ''
     if [ "$(id -un)" = ${lib.escapeShellArg facts.agent_user} ]; then

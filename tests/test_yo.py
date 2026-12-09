@@ -2130,13 +2130,17 @@ class TestSshConfigReachesBox(FakeHome):
 
     def setUp(self):
         super().setUp()
-        self.instance_cfg = yo.ssh_cfg()
+        self.yo_log = stub_yo(self)
+        self.instance_cfg = yo.user_ssh_cfg()
         os.makedirs(os.path.dirname(self.instance_cfg))
+        self.block = 'Host %s\n  HostKeyAlias %s\n  UserKnownHostsFile "%s"\n' % (
+            yo.box.vm_host,
+            yo.box.vm_host,
+            yo.known_hosts_path(),
+        )
         with open(self.instance_cfg, "w") as handle:
-            handle.write(
-                'Host %s\n  HostKeyAlias %s\n  UserKnownHostsFile "%s"\n'
-                % (yo.box.vm_host, yo.box.vm_host, yo.known_hosts_path())
-            )
+            handle.write("\n".join(yo.sshconfig.ensure_forwards_block()) + "\n")
+            handle.write(self.block)
         self.config = os.path.join(self.home, ".ssh", "config")
 
     def write_config(self, text, mode=0o600):
@@ -2145,29 +2149,91 @@ class TestSshConfigReachesBox(FakeHome):
             handle.write(text)
         os.chmod(self.config, mode)
 
+    def reaches(self):
+        return yo.ssh_config_reach().hooked
+
+    def write_legacy_file(self):
+        """The instance's ssh.config, as Lima, or a yo before user.ssh.config,
+        wrote it: the box's block, no hook."""
+        with open(yo.sshconfig.legacy_ssh_cfg(), "w") as handle:
+            handle.write(self.block)
+
+    def test_the_check_runs_no_hook(self):
+        self.write_config("Include %s\n" % self.instance_cfg)
+        self.assertTrue(self.reaches())
+        self.assertEqual(logged(self.yo_log), [])
+
+    def test_the_hook_of_a_yo_on_an_awkward_path_is_found(self):
+        stub_yo(self, suffix=AWKWARD_PATH_SUFFIX)
+        with open(self.instance_cfg, "w") as handle:
+            handle.write("\n".join(yo.sshconfig.ensure_forwards_block()) + "\n")
+            handle.write(self.block)
+        self.write_config("Include %s\n" % self.instance_cfg)
+        self.assertTrue(self.reaches())
+
+    def test_a_file_with_the_box_block_and_no_hook_does_not_reach_it(self):
+        # A Linux host's older line reaches the instance's ssh.config, which
+        # pins as yo does and runs no hook.
+        self.write_legacy_file()
+        self.write_config("Include %s\n" % yo.sshconfig.legacy_ssh_cfg())
+        self.assertEqual(
+            yo.ssh_config_reach(), yo.sshconfig.Reach(hooked=False, legacy=True)
+        )
+
+    def test_the_older_line_is_seen_beside_the_new_one(self):
+        # A Mac's: the new line on top, and Lima's own file still read below.
+        self.write_legacy_file()
+        self.write_config(
+            "%s\n%s\n"
+            % (
+                yo.SSH_CONFIG_INCLUDE_LINE.replace("~", self.home),
+                yo.sshconfig.LEGACY_INCLUDE_LINE.replace("~", self.home),
+            )
+        )
+        self.assertEqual(
+            yo.ssh_config_reach(), yo.sshconfig.Reach(hooked=True, legacy=True)
+        )
+
+    def test_the_older_line_with_no_file_behind_it_is_not_seen(self):
+        self.write_config(
+            "%s\n%s\n"
+            % (
+                yo.SSH_CONFIG_INCLUDE_LINE.replace("~", self.home),
+                yo.sshconfig.LEGACY_INCLUDE_LINE.replace("~", self.home),
+            )
+        )
+        self.assertEqual(
+            yo.ssh_config_reach(), yo.sshconfig.Reach(hooked=True, legacy=False)
+        )
+
+    def test_a_hook_that_names_another_yo_does_not_reach_it(self):
+        self.write_config("Include %s\n" % self.instance_cfg)
+        stub_yo(self)
+        self.assertFalse(self.reaches())
+
     def test_no_config_does_not_reach_the_box(self):
-        self.assertFalse(yo.ssh_config_reaches_box())
+        self.assertFalse(self.reaches())
 
     def test_the_per_instance_line_reaches_it(self):
         self.write_config("Include %s\n" % self.instance_cfg)
-        self.assertTrue(yo.ssh_config_reaches_box())
+        self.assertTrue(self.reaches())
 
     def test_the_glob_for_both_hosts_reaches_it(self):
         self.write_config(
             yo.SSH_CONFIG_INCLUDE_LINE.replace("~", self.home) + "\nHost other\n"
         )
-        self.assertTrue(yo.ssh_config_reaches_box())
+        self.assertTrue(self.reaches())
 
     def test_an_include_naming_two_paths_reaches_it(self):
         self.write_config("Include /nonexistent/x.config %s\n" % self.instance_cfg)
-        self.assertTrue(yo.ssh_config_reaches_box())
+        self.assertTrue(self.reaches())
 
     @unittest.skipIf(os.getuid() == 0, "root owns everything ssh would accept")
     def test_a_config_owned_by_another_account_is_an_error_naming_chown(self):
         self.write_config("Include %s\n" % self.instance_cfg)
         with mock.patch.object(yo.sshconfig.os, "getuid", return_value=os.getuid() + 1):
             with self.assertRaises(yo.YoError) as caught:
-                yo.ssh_config_reaches_box()
+                yo.ssh_config_reach()
         self.assertIn("bad owner", caught.exception.message)
         self.assertIn(
             "sudo chown %d %s" % (os.getuid() + 1, self.config),
@@ -2181,28 +2247,28 @@ class TestSshConfigReachesBox(FakeHome):
             'Host *\n  UserKnownHostsFile "%s" /tmp/other\nInclude %s\n'
             % (yo.known_hosts_path(), self.instance_cfg)
         )
-        self.assertFalse(yo.ssh_config_reaches_box())
+        self.assertFalse(self.reaches())
 
     def test_an_earlier_block_that_renames_the_pin_does_not(self):
         # The pin file is the right one, but ssh would look in it for another name.
         self.write_config(
             "Host *\n  HostKeyAlias other\nInclude %s\n" % self.instance_cfg
         )
-        self.assertFalse(yo.ssh_config_reaches_box())
+        self.assertFalse(self.reaches())
 
     def test_a_commented_line_does_not(self):
         self.write_config("# Include %s\n" % self.instance_cfg)
-        self.assertFalse(yo.ssh_config_reaches_box())
+        self.assertFalse(self.reaches())
 
     def test_an_include_after_a_host_block_applies_only_to_that_block(self):
         self.write_config("Host other\n  User x\nInclude %s\n" % self.instance_cfg)
-        self.assertFalse(yo.ssh_config_reaches_box())
+        self.assertFalse(self.reaches())
 
     def test_a_path_relative_to_home_misses_because_ssh_reads_it_from_ssh_dir(self):
-        # `Include .lima/yolobox/ssh.config` reads ~/.ssh/.lima/..., not ~/.lima/...
+        # `Include .lima/yolobox/user.ssh.config` reads ~/.ssh/.lima/..., not ~/.lima/...
         relative = os.path.relpath(self.instance_cfg, self.home)
         self.write_config("Include %s\n" % relative)
-        self.assertFalse(yo.ssh_config_reaches_box())
+        self.assertFalse(self.reaches())
 
     def test_a_config_ssh_refuses_is_an_error_naming_why(self):
         for text, mode, needle in (
@@ -2213,7 +2279,7 @@ class TestSshConfigReachesBox(FakeHome):
             with self.subTest(needle=needle):
                 self.write_config(text, mode)
                 with self.assertRaises(yo.YoError) as caught:
-                    yo.ssh_config_reaches_box()
+                    yo.ssh_config_reach()
                 self.assertIn(
                     "ssh cannot read %s" % self.config, caught.exception.message
                 )
@@ -2256,11 +2322,19 @@ class TestEnsureSshConfigInclude(FakeHome):
                 raise yo.YoError(
                     "ssh cannot read %s: %s" % (self.config_path(), failure)
                 )
-            return text is not None and yo.SSH_CONFIG_INCLUDE_LINE in text
+            return yo.sshconfig.Reach(
+                hooked=text is not None and yo.SSH_CONFIG_INCLUDE_LINE in text,
+                legacy=text is not None and yo.sshconfig.LEGACY_INCLUDE_LINE in text,
+            )
 
-        patcher = mock.patch.object(yo.sshconfig, "ssh_config_reaches_box", reaches)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for name, fake in (
+            ("ssh_config_reach", reaches),
+            # The box's own files are SshConfigCase's.
+            ("write_ssh_config", lambda: None),
+        ):
+            patcher = mock.patch.object(yo.sshconfig, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def config_path(self):
         return os.path.join(self.home, ".ssh", "config")
@@ -2275,6 +2349,34 @@ class TestEnsureSshConfigInclude(FakeHome):
     def read_config(self):
         with open(self.config_path(), "r") as handle:
             return handle.read()
+
+    def said(self):
+        return [call.args[0] for call in yo.ui.err.call_args_list]
+
+    def test_the_older_line_is_named_to_delete_and_nothing_is_edited(self):
+        for original in (
+            yo.sshconfig.LEGACY_INCLUDE_LINE + "\nHost other\n",
+            INCLUDE + yo.sshconfig.LEGACY_INCLUDE_LINE + "\n",
+        ):
+            with self.subTest(original=original):
+                yo.ui.err.reset_mock()
+                self.write_config(original)
+                with (
+                    isatty(True),
+                    mock.patch(
+                        "builtins.input", side_effect=AssertionError("must not prompt")
+                    ),
+                ):
+                    with self.assertRaises(yo.YoError) as caught:
+                        yo.ensure_ssh_config_include(refuse=True)
+                    self.assertFalse(yo.ensure_ssh_config_include(refuse=False))
+                self.assertEqual(caught.exception.code, 1)
+                self.assertEqual(self.read_config(), original)
+                said = self.said()
+                self.assertIn("        " + yo.sshconfig.LEGACY_INCLUDE_LINE, said)
+                self.assertIn("        " + yo.SSH_CONFIG_INCLUDE_LINE, said)
+                delete = said.index("        " + yo.sshconfig.LEGACY_INCLUDE_LINE)
+                self.assertIn("Delete this line:", said[delete - 1])
 
     def test_a_line_another_yo_added_after_the_prompt_is_not_added_again(self):
         # Two yo bootstraps prompted at once and both were answered y.
@@ -2447,6 +2549,32 @@ LIMA_BLOCK = (
 )
 
 
+# A launcher's directory name that holds what ssh's config, its %-tokens and
+# the shell each read as syntax, and a character past ASCII.
+AWKWARD_PATH_SUFFIX = " o'neil a%b\\c\\'d \u00e9"
+
+
+def stub_yo(test, suffix=""):
+    """A `yo` that only logs its arguments, installed as the running yo's
+    launcher, so a test that has a real ssh read the config starts no real yo
+    but the hook runs this one. Returns the log's path."""
+    directory = tempfile.mkdtemp(suffix=suffix)
+    test.addCleanup(shutil.rmtree, directory, True)
+    log = os.path.join(directory, "log")
+    stub = Path(directory, "yo")
+    stub.write_text('#!/bin/sh\necho "$@" >> "%s"\n' % log)
+    stub.chmod(0o755)
+    patcher = mock.patch.object(yo.sshconfig, "SCRIPT_DIR", Path(directory))
+    patcher.start()
+    test.addCleanup(patcher.stop)
+    return log
+
+
+def logged(log):
+    """The lines the stub yo logged, none when it never ran."""
+    return Path(log).read_text().splitlines() if os.path.exists(log) else []
+
+
 class SshConfigCase(FakeHome):
     """The machine's ssh.config written from the driver's facts (Lima's, unless
     a test says otherwise), and what a real ssh makes of it."""
@@ -2459,14 +2587,30 @@ class SshConfigCase(FakeHome):
         patcher.start()
         self.addCleanup(patcher.stop)
         os.makedirs(yo.instance_dir())
+        self.yo_log = stub_yo(self)
 
     def write(self):
+        """Both files written; the text of the one ~/.ssh/config includes."""
         yo.sshconfig.write_ssh_config()
         return self.read_config()
 
-    def read_config(self):
-        with open(yo.ssh_cfg(), "r") as handle:
+    def read_config(self, path=None):
+        with open(path or yo.user_ssh_cfg(), "r") as handle:
             return handle.read()
+
+    def write_home_ssh_config(self, text):
+        """~/.ssh/config in the fake home."""
+        path = os.path.join(self.home, ".ssh", "config")
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        with open(path, "w") as handle:
+            handle.write(text)
+        os.chmod(path, 0o600)
+        return path
+
+    def hook(self):
+        """The Match line of the included file that runs yo."""
+        (line,) = [line for line in self.read_config().splitlines() if " exec " in line]
+        return line
 
     def effective(self, argv, host=None):
         completed = subprocess.run(
@@ -2479,19 +2623,92 @@ class SshConfigCase(FakeHome):
 
 
 class TestWriteSshConfig(SshConfigCase):
-    def test_the_file_is_private_and_a_second_write_changes_nothing(self):
+    def test_the_files_are_private_and_a_second_write_changes_nothing(self):
         first = self.write()
-        self.assertEqual(stat.S_IMODE(os.stat(yo.ssh_cfg()).st_mode), 0o600)
+        for path in (yo.ssh_cfg(), yo.user_ssh_cfg()):
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600, path)
         with mock.patch.object(yo.proc, "atomic_write") as write:
             yo.sshconfig.write_ssh_config()
         write.assert_not_called()
         self.assertEqual(self.read_config(), first)
 
-    def test_the_file_lima_regenerates_at_a_start_is_put_back(self):
-        wanted = self.write()
-        with open(yo.ssh_cfg(), "w") as handle:
+    def test_neither_file_is_the_one_lima_rewrites_at_every_start(self):
+        # A limactl start outside yo writes ssh.config in its own shape, which
+        # would drop the hook exactly when it is needed.
+        self.write()
+        lima_own = os.path.join(yo.instance_dir(), "ssh.config")
+        with open(lima_own, "w") as handle:
             handle.write(LIMA_BLOCK)
-        self.assertEqual(self.write(), wanted)
+        self.assertNotIn(lima_own, (yo.ssh_cfg(), yo.user_ssh_cfg()))
+        self.assertIn("_ensure-forwards", self.hook())
+
+    @needs_tool("ssh")
+    def test_a_hook_naming_a_yo_an_upgrade_removed_is_written_anew_on_the_check(
+        self,
+    ):
+        # brew upgrade deletes the keg the old hook named; the next yo command
+        # that checks the ssh config writes the hook with the yo that runs now.
+        self.write()
+        gone = Path(self.hook().split('"', 2)[1].split(" ", 1)[0]).parent
+        shutil.rmtree(gone)
+        log = stub_yo(self)
+        self.write_home_ssh_config(
+            yo.SSH_CONFIG_INCLUDE_LINE.replace("~", self.home) + "\n"
+        )
+        with mock.patch.object(yo.sys, "stdin", mock.Mock(isatty=lambda: False)):
+            self.assertTrue(yo.ensure_ssh_config_include(refuse=True))
+        self.assertIn(str(Path(log).parent / "yo"), self.hook())
+        # The check is a real `ssh -G` through ~/.ssh/config, which ran no hook.
+        self.assertEqual(logged(log), [])
+
+    def test_the_hook_runs_yo_by_the_path_on_PATH_that_leads_to_this_yo(self):
+        # brew's bin/yo and a nix profile's bin/yo are links that follow an
+        # upgrade; the path they lead to does not.
+        launcher = str(yo.sshconfig.SCRIPT_DIR / "yo")
+        on_path = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, on_path)
+        os.symlink(launcher, os.path.join(on_path, "yo"))
+        other = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, other)
+        shutil.copy(launcher, os.path.join(other, "yo"))
+        for path, named in (
+            ([on_path], os.path.join(on_path, "yo")),
+            # Another install of yo is never this one, whatever PATH finds first.
+            ([other, on_path], launcher),
+            ([], launcher),
+        ):
+            with self.subTest(path=path):
+                with mock.patch.dict(
+                    os.environ, {"PATH": os.pathsep.join(path + ["/usr/bin:/bin"])}
+                ):
+                    self.write()
+                self.assertIn(shlex.quote(named) + " _ensure-forwards", self.hook())
+
+    def test_a_yo_found_through_a_relative_PATH_entry_is_not_named(self):
+        # ssh's shell would look it up from wherever the ssh runs.
+        launcher = str(yo.sshconfig.SCRIPT_DIR / "yo")
+        cwd = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cwd)
+        os.mkdir(os.path.join(cwd, "bin"))
+        os.symlink(launcher, os.path.join(cwd, "bin", "yo"))
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(cwd)
+        with mock.patch.dict(os.environ, {"PATH": "bin:/usr/bin:/bin"}):
+            self.write()
+        self.assertIn(shlex.quote(launcher) + " _ensure-forwards", self.hook())
+
+    def test_the_build_named_launcher_stands_in_when_PATH_has_none(self):
+        # brew's opt link: it outlives the Cellar path this package sits at.
+        opt = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, opt)
+        launcher = os.path.join(opt, "yo")
+        os.symlink(str(yo.sshconfig.SCRIPT_DIR / "yo"), launcher)
+        with (
+            mock.patch.object(yo.sshconfig, "YO_LAUNCHER", launcher),
+            mock.patch.dict(os.environ, {"PATH": "/usr/bin:/bin"}),
+        ):
+            self.write()
+        self.assertIn(launcher + " _ensure-forwards", self.hook())
 
     def test_the_operators_block_names_the_facts_and_pins_the_key(self):
         text = self.write()
@@ -2513,13 +2730,18 @@ class TestWriteSshConfig(SshConfigCase):
         ):
             self.assertIn("\n  " + line + "\n", block + "\n", line)
 
+    def test_a_yo_on_a_path_with_a_double_quote_cannot_be_hooked(self):
+        stub_yo(self, suffix=' a"b')
+        with self.assertRaisesRegex(yo.YoError, "double quote"):
+            self.write()
+
     def test_both_blocks_pin_under_the_one_alias(self):
         aliases = re.findall(r"^\s*HostKeyAlias (.*)$", self.write(), re.M)
         self.assertEqual(aliases, [yo.box.vm_host] * 2)
 
     def test_the_agent_role_gets_its_own_master_above_the_operators_block(self):
         text = self.write()
-        match = text.split("Match host lima-yolobox user agent\n", 1)[1]
+        match = text.split("Match originalhost lima-yolobox user agent\n", 1)[1]
         self.assertIn('  ControlPath "%s"' % yo.agent_control_path(), match)
         self.assertLess(text.index("ssh-agent.sock"), text.index("yo-op.sock"))
 
@@ -2568,6 +2790,91 @@ class TestWriteSshConfig(SshConfigCase):
         ):
             with self.assertRaisesRegex(yo.YoError, "double quote"):
                 yo.sshconfig.write_ssh_config()
+
+    @needs_tool("ssh")
+    def test_ssh_runs_the_forwards_command_once_for_each_name_and_role_of_the_box(
+        self,
+    ):
+        self.write()
+        for host, user in (
+            (yo.box.vm_host, "user"),
+            (yo.box.vm_host, "agent"),
+            (yo.box.herdr_alias, "agent"),
+        ):
+            with self.subTest(host=host, user=user):
+                before = len(logged(self.yo_log))
+                resolved = self.effective(
+                    ["ssh", "-F", yo.user_ssh_cfg(), "-o", "User=" + user], host
+                )
+                self.assertEqual(
+                    logged(self.yo_log)[before:],
+                    ["_ensure-forwards %s" % yo.box.name],
+                )
+                # It never applies: every keyword is what the blocks below say.
+                self.assertEqual(resolved["hostname"], "127.0.0.1")
+                self.assertEqual(resolved["port"], "60022")
+
+    @needs_tool("ssh")
+    def test_yos_own_config_runs_no_hook_and_resolves_the_same(self):
+        # yo's own ssh opens and rides the master itself; a hook there would
+        # start a second yo for every ssh yo runs.
+        self.write()
+        for host, user in (
+            (yo.box.vm_host, "user"),
+            (yo.box.vm_host, "agent"),
+            (yo.box.herdr_alias, "agent"),
+        ):
+            with self.subTest(host=host, user=user):
+                argv = ["-o", "User=" + user]
+                own = self.effective(["ssh", "-F", yo.ssh_cfg()] + argv, host)
+                users = self.effective(["ssh", "-F", yo.user_ssh_cfg()] + argv, host)
+                self.assertEqual(own, users)
+        self.assertEqual(logged(self.yo_log), ["_ensure-forwards %s" % yo.box.name] * 3)
+
+    @needs_tool("ssh")
+    def test_a_hostname_set_above_the_include_does_not_hide_the_hook(self):
+        # A user's own `Host *` block above the Include line rewrites every
+        # name; the hook matches the name as typed.
+        self.write()
+        config = self.write_home_ssh_config(
+            "Host *\n  Hostname 10.9.9.9\nInclude %s\n" % yo.user_ssh_cfg()
+        )
+        for host in (yo.box.vm_host, yo.box.herdr_alias):
+            with self.subTest(host=host):
+                before = len(logged(self.yo_log))
+                self.effective(["ssh", "-F", config], host)
+                self.assertEqual(
+                    logged(self.yo_log)[before:],
+                    ["_ensure-forwards %s" % yo.box.name],
+                )
+
+    @needs_tool("ssh")
+    def test_the_hook_leaves_how_ssh_resolves_any_other_host_alone(self):
+        # An alias whose Hostname a later block names: a config read a second
+        # time under the rewritten name would hand the alias that block's User.
+        self.write()
+        theirs = "Host gh\n  Hostname example.com\nHost example.com\n  User other\n"
+        without = self.write_home_ssh_config(theirs)
+        bare = self.effective(["ssh", "-F", without], "gh")
+        included = self.write_home_ssh_config(
+            "Include %s\n%s" % (yo.user_ssh_cfg(), theirs)
+        )
+        self.assertEqual(self.effective(["ssh", "-F", included], "gh"), bare)
+
+    @needs_tool("ssh")
+    def test_ssh_to_any_other_name_runs_nothing(self):
+        self.write()
+        self.effective(["ssh", "-F", yo.user_ssh_cfg()], "lima-other")
+        self.assertEqual(logged(self.yo_log), [])
+
+    @needs_tool("ssh")
+    def test_any_character_but_a_double_quote_in_the_path_of_yo_survives(self):
+        # A blank, a quote, a backslash and a % are each syntax to ssh's
+        # config, its %-tokens or the shell.
+        log = stub_yo(self, suffix=AWKWARD_PATH_SUFFIX)
+        self.write()
+        self.effective(["ssh", "-F", yo.user_ssh_cfg()])
+        self.assertEqual(logged(log), ["_ensure-forwards %s" % yo.box.name])
 
     @needs_tool("ssh")
     def test_no_role_forwards_an_agent_whatever_a_later_block_says(self):
@@ -2746,7 +3053,8 @@ class TestKnownHostsLines(FakeHome):
 
     def test_a_line_that_is_not_a_host_key_fails_the_whole_fetch(self):
         # The fetch is the guest's words. A known_hosts marker, a second host
-        # pattern, a comment or a key type the guest never generates must not
+        # pattern, a comment or a key type the box does not declare (OpenSSH
+        # 10.6 serves mldsa44-ed25519 unless told not to) must not
         # be written beside a real key, and must not be written on its own
         # either.
         key = "ssh-ed25519 AAAAC3abc== root@yolobox\n"
@@ -2761,6 +3069,8 @@ class TestKnownHostsLines(FakeHome):
             "#ssh-ed25519 AAAAC3abc==",
             "ecdsa-sha2-nistp256 AAAAE2abc==",
             "ssh-dss AAAAB3NzaC1kc3M=",
+            "ssh-mldsa44-ed25519 AAAAC3abc==",
+            "ssh-mldsa44-ed25519@openssh.com AAAAC3abc==",
             "ssh-ed25519\x1b[2J AAAAC3abc==",
         ):
             for pubkeys in (raw + "\n", key + raw + "\n", raw + "\n" + key):
@@ -2785,6 +3095,7 @@ class TestSshOptionValuesSurviveAHomeWithASpace(FakeHome):
 
     @needs_tool("ssh")
     def test_the_agents_control_path_and_the_forwarded_socket_reach_ssh_whole(self):
+        stub_yo(self)
         home = os.path.join(self.home, "h o m e")
         os.makedirs(home)
         with with_home(home):
@@ -2831,7 +3142,12 @@ class TestEnsureGuestKnownHosts(FakeHome):
         # Nothing pinned yet: first contact is the only way to learn the key.
         self.assertIs(role, yo.OPERATOR_FIRST_CONTACT)
         self.assertEqual(argv[0], "sh")
-        self.assertIn(yo.HOST_KEY_GLOB, argv[-1])
+        # Exactly the files of the key types the box declares, never a glob a
+        # newer sshd's extra key would also match.
+        self.assertEqual(
+            argv[-1],
+            "cat /etc/ssh/ssh_host_rsa_key.pub /etc/ssh/ssh_host_ed25519_key.pub",
+        )
 
         with open(yo.known_hosts_path(), "r") as handle:
             content = handle.read()
@@ -2896,7 +3212,7 @@ class TestEnsureGuestKnownHosts(FakeHome):
         self.assertFalse(caught.exception.message.startswith("yo:"))
 
     def test_the_fetch_dials_the_port_it_proved(self):
-        # ssh.config may name another port (written before a port change, or
+        # yo's ssh config may name another port (written before a port change, or
         # not at all yet); the fetch must reach the listener that was proved.
         facts = yo.SshFacts(60123, "op", "/k", "none")
         proc = mock.Mock(
@@ -3390,37 +3706,55 @@ class TestAwsBrokerHealth(FakeHome):
         self.assertIsNone(health)
 
 
-class TestOpProbeAlive(unittest.TestCase):
-    def proc(self, returncode, stdout=""):
-        return mock.Mock(returncode=returncode, stdout=stdout)
+class TestOpAgentAnswer(unittest.TestCase):
+    """The reading of `ssh-add -l` through the 1Password forward: one of four
+    answers, decided from the exit code and the words, never from either alone."""
 
-    def test_exit_0_is_alive(self):
-        self.assertTrue(
-            yo.op_probe_alive(self.proc(0, "2048 SHA256:... user@host (RSA)\n"))
-        )
+    def answer(self, returncode, stdout="", stderr=""):
+        completed = subprocess.CompletedProcess(["ssh-add"], returncode, stdout, stderr)
+        return yo.op_agent_answer(completed)
 
-    def test_exit_1_no_identities_is_alive(self):
-        self.assertTrue(
-            yo.op_probe_alive(self.proc(1, "The agent has no identities.\n"))
-        )
+    def test_exit_0_serves_keys(self):
+        answer = self.answer(0, "256 SHA256:x user@host (ED25519)\n")
+        self.assertIs(answer, yo.OpAgent.SERVES_KEYS)
 
-    def test_exit_1_communication_failure_is_dead(self):
-        self.assertFalse(
-            yo.op_probe_alive(
-                self.proc(
-                    1, "error fetching identities: communication with agent failed\n"
-                )
-            )
-        )
+    def test_exit_1_with_no_identities_is_a_live_agent_with_nothing_to_offer(self):
+        answer = self.answer(1, "The agent has no identities.\n")
+        self.assertIs(answer, yo.OpAgent.NO_IDENTITIES)
 
-    def test_exit_2_is_dead(self):
-        self.assertFalse(
-            yo.op_probe_alive(
-                self.proc(
-                    2, "Could not open a connection to your authentication agent.\n"
-                )
-            )
+    def test_no_identities_with_any_other_exit_is_not_known(self):
+        answer = self.answer(2, "The agent has no identities.\n")
+        self.assertIs(answer, yo.OpAgent.UNKNOWN)
+
+    def test_each_word_of_a_forward_that_leads_nowhere_is_dead(self):
+        for code, stderr in (
+            (1, "error fetching identities: communication with agent failed\n"),
+            (2, "Error connecting to agent: Connection refused\n"),
+            (2, "Could not open a connection to your authentication agent.\n"),
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertIs(self.answer(code, "", stderr), yo.OpAgent.DEAD)
+
+    def test_empty_output_with_exit_1_is_not_known(self):
+        self.assertIs(self.answer(1), yo.OpAgent.UNKNOWN)
+
+    def test_exit_2_with_no_words_is_not_known(self):
+        self.assertIs(self.answer(2), yo.OpAgent.UNKNOWN)
+
+    def test_a_signal_is_not_known(self):
+        self.assertIs(self.answer(-13), yo.OpAgent.UNKNOWN)
+
+    def test_an_unknown_answer_is_a_failure_in_its_own_words(self):
+        completed = subprocess.CompletedProcess(
+            ["ssh-add"], 1, "out lizard\n", "err  lizard\n"
         )
+        verdict = yo.judge_op_agent(completed)
+        self.assertIsNone(verdict.notice)
+        self.assertIn("words yo does not know: err lizard", verdict.failure)
+
+    def test_exit_0_wins_over_words_that_would_say_dead(self):
+        answer = self.answer(0, "Error connecting to agent\n")
+        self.assertIs(answer, yo.OpAgent.SERVES_KEYS)
 
 
 BAD_PIDS = [0, 1, -1, True, False, "123", 12.0, None]
@@ -3859,6 +4193,9 @@ class TestLimaDestroy(FakeHome):
         self.agent_master = False
         self.agent_master_survives_exit = False
         self.delete_code = 0
+        # The box has yo's ssh config, as any box with a master of yo's does.
+        os.makedirs(yo.instance_dir(), exist_ok=True)
+        open(yo.state.ssh_cfg(), "w").close()
         self.calls = []
         self.lines = []
         for patcher in (
@@ -4657,7 +4994,7 @@ class TestStatusWithVmDown(unittest.TestCase):
             ),
             mock.patch.object(yo.sshx, "ssh_run", ssh_run),
             # The port sends no banner: nothing listens.
-            mock.patch.object(yo.unlock, "ssh_banner", lambda endpoint: ""),
+            mock.patch.object(yo.unlock, "ssh_banner", lambda port: ""),
             mock.patch.object(yo.shutil, "which", lambda name: None),
         ):
             with self.assertRaises(yo.YoError) as caught:
@@ -4691,7 +5028,7 @@ class TestStatusLooksInsideAnInitrdOnlyUnderTheBoxLock(FakeHome):
             mock.patch.object(yo.LIMA, "disk_image", return_value=None),
             mock.patch.object(yo.LIMA, "ssh_port", return_value=60022),
             mock.patch.object(yo.proc, "run", run),
-            mock.patch.object(yo.unlock, "ssh_banner", lambda endpoint: banner),
+            mock.patch.object(yo.unlock, "ssh_banner", lambda port: banner),
             hostagent_holds_the_port(),
             mock.patch.object(yo.shutil, "which", lambda name: None),
             self.assertRaises(yo.YoError) as caught,
@@ -4962,7 +5299,7 @@ class TestUnlockDiskSendsThePassphraseOnlyToTheInitrd(unittest.TestCase):
             mock.patch.object(
                 yo.unlock,
                 "endpoint_kind",
-                lambda endpoint: yo.unlock.Banner(next(kinds), "SSH-2.0-x"),
+                lambda port: yo.unlock.Banner(next(kinds), "SSH-2.0-x"),
             ),
             # The gate reads the banner again; these rounds are about the first read.
             mock.patch.object(yo.unlock, "initrd_endpoint", lambda held: gate),
@@ -5147,7 +5484,7 @@ class TestSshBannerReadsTheWholeLine(unittest.TestCase):
             "create_connection",
             lambda address, timeout: self.Client(client, received),
         ):
-            return yo.unlock.ssh_banner(yo.SshFacts(1, "op", "/k", "none"))
+            return yo.unlock.ssh_banner(1)
 
     def test_a_line_sent_in_two_segments_is_read_whole(self):
         mark = yo.STAGE2_SSH_BANNER_MARK.encode()
@@ -5180,7 +5517,7 @@ class TestSshBannerTellsNothingListeningFromAHostFailure(unittest.TestCase):
         with mock.patch.object(
             yo.unlock.socket, "create_connection", side_effect=failure
         ):
-            return yo.unlock.endpoint_kind(yo.SshFacts(60022, "op", "/k", "none"))
+            return yo.unlock.endpoint_kind(60022)
 
     def test_a_port_that_sends_no_line_is_no_banner_naming_what_came_instead(self):
         for failure, said in (
@@ -5210,6 +5547,11 @@ class TestSshBannerTellsNothingListeningFromAHostFailure(unittest.TestCase):
                     yo.YoError, "cannot read the ssh banner on 127.0.0.1:60022"
                 ):
                     self.banner_when_connect_raises(OSError(code, os.strerror(code)))
+
+
+# The longest a test waits for another thread, a bound for a test that fails and
+# never an ordering of events.
+THREAD_BOUND_SECONDS = 30
 
 
 class TestTheBoxLockIsTakenOnceAndHandedDown(FakeHome):
@@ -5247,8 +5589,61 @@ class TestTheBoxLockIsTakenOnceAndHandedDown(FakeHome):
         with self.assertRaisesRegex(TypeError, "only state.box_lock"):
             yo.state.HeldBox(object())
 
+    def test_a_yo_waiting_while_the_lock_file_is_deleted_locks_the_new_file(self):
+        # `yo destroy` deletes the file under the lock. The waiter wakes holding
+        # the deleted file's lock, which no later yo can see: it must lock the
+        # file the path names now. `on_wait` is the moment it is about to block.
+        path = yo.state.box_lock_path()
+        blocked, got, leave = threading.Event(), threading.Event(), threading.Event()
+
+        def waiter():
+            with yo.common.held_flock(path, wait=True, on_wait=blocked.set):
+                got.set()
+                leave.wait(THREAD_BOUND_SECONDS)
+
+        thread = threading.Thread(target=waiter)
+        with yo.box_lock(wait=True) as held:
+            thread.start()
+            self.assertTrue(blocked.wait(THREAD_BOUND_SECONDS))
+            yo.state.remove_box_lock(held)
+        try:
+            self.assertTrue(got.wait(THREAD_BOUND_SECONDS))
+            self.assertTrue(box_lock_is_held())
+        finally:
+            leave.set()
+            thread.join(THREAD_BOUND_SECONDS)
+
+    def test_a_wait_that_starts_over_on_a_new_lock_file_is_said_once(self):
+        # Another yo holds every file the path names, and deletes the first
+        # while this one waits on it: the wait goes on on the new file, and
+        # the line saying so is already out.
+        path = yo.state.box_lock_path()
+        real_flock = fcntl.flock
+        deleted = []
+        said = []
+
+        def flock(fd, operation):
+            if operation & fcntl.LOCK_NB:
+                raise BlockingIOError()
+            if not deleted:
+                os.unlink(path)
+                deleted.append(path)
+            real_flock(fd, operation)
+
+        with mock.patch.object(yo.common.fcntl, "flock", flock):
+            with yo.common.held_flock(path, wait=True, on_wait=lambda: said.append(1)):
+                pass
+        self.assertEqual(deleted, [path])
+        self.assertEqual(said, [1])
+
+    def test_removing_a_lock_file_that_is_already_gone_is_not_an_error(self):
+        with yo.box_lock(wait=True) as held:
+            yo.state.remove_box_lock(held)
+            yo.state.remove_box_lock(held)
+
     HOLDERS = (
-        "yo up, yo bootstrap, yo disk-grow, yo down, yo destroy --yes or yo status"
+        "yo up, yo bootstrap, yo disk-grow, yo down, yo destroy --yes, yo status or "
+        "yo _ensure-forwards (which an ssh to the box runs)"
     )
 
     def test_a_wait_for_another_yo_is_said_in_one_line_before_it_blocks(self):

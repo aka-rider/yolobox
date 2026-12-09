@@ -135,6 +135,7 @@ def cmd_zed(args: argparse.Namespace) -> None:
 
 def cmd_aws_check(args: argparse.Namespace) -> None:
     sshx.require_agent_account()
+    sshx.operator_master()
     if not forwards.vm_services():
         raise YoError(
             "AWS is disabled on this host (no 'aws' CLI, or no SSO profiles in ~/.aws/config) — nothing to check"

@@ -25,6 +25,7 @@ from .config import (
 )
 from .driver import (
     NO_SIZE,
+    BrokenInstance,
     DriverHints,
     NewBox,
     Removal,
@@ -162,16 +163,6 @@ RUNNING = "Running"
 PRE_BOOT_STATUSES = ("Installing", "Starting", "Stopped")
 # lima's own key file, which logs in as the operator and, in the initrd, as root.
 LIMA_USER_KEY = ".lima/_config/user"
-
-
-class BrokenInstance(YoError):
-    """limactl reports the instance as Broken; the message quotes what it says.
-
-    Every reader of the instance's settings raises it, since a listing that
-    lima could not load has no settings to judge. vm_status() alone turns it
-    back into the status, for the callers that decide by the status and say
-    where to look themselves.
-    """
 
 
 # st_blocks counts blocks of this size whatever the filesystem's own is (POSIX).

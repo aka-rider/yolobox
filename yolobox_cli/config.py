@@ -20,6 +20,16 @@ YO_VERSION = "dev"
 # tarball with no git metadata, so a brew yo keeps "dev" here and builds its
 # release tag instead (release.own_release_ref).
 YO_SOURCE_REV = "dev"
+# The yo the ssh config's hook runs, rewritten at build time to a path that
+# outlives an upgrade of this one: brew's opt link, nix's wrapper. Empty here,
+# so a checkout runs its own launcher (sshconfig.hook_launcher).
+YO_LAUNCHER = ""
+
+# The ssh host key types the guest's sshd generates and serves (ssh-keygen -t
+# names, whose public-key lines read "ssh-<type>"), and the only ones yo pins:
+# the box declares exactly these as services.openssh.hostKeys, so a type that
+# a newer OpenSSH adds to its defaults is neither served nor read.
+SSH_HOST_KEY_TYPES = FACTS["ssh_host_key_types"]
 
 DEFAULT_INSTANCE = FACTS["default_instance"]
 # One DNS label (RFC 1123, lowercase); the flake matches the same pattern against
@@ -39,11 +49,19 @@ OPERATOR_ACCOUNT_RE = re.compile(FACTS["operator_account_re"])
 # logging in, and never offers a stage 2 a user it rejects.
 STAGE2_SSH_BANNER_MARK = FACTS["stage2_ssh_banner_mark"]
 INITRD_SSH_BANNER_MARK = FACTS["initrd_ssh_banner_mark"]
+# yo's two ssh config files in each instance directory, written together
+# (sshconfig.write_ssh_config): the one ~/.ssh/config includes, which herdr,
+# editors and a bare ssh read and which holds the hook that declares the
+# forwards, and the one every ssh yo runs reads (-F), without the hook. Lima
+# rewrites its own `ssh.config` there on every start, so neither is that.
+USER_SSH_CONFIG = "user.ssh.config"
+YO_SSH_CONFIG = "yo.ssh.config"
 # The one ~/.ssh/config line that reaches every machine on both hosts: libvirt's
 # instance files and Lima's. An Include applies only to the Host or Match block
 # it follows, so it belongs above the first one (ssh_config_reaches_box()).
-SSH_CONFIG_INCLUDE_LINE = (
-    "Include ~/.local/state/yolobox/instances/*/ssh.config ~/.lima/*/ssh.config"
+SSH_CONFIG_INCLUDE_LINE = "Include %s %s" % (
+    "~/.local/state/yolobox/instances/*/" + USER_SSH_CONFIG,
+    "~/.lima/*/" + USER_SSH_CONFIG,
 )
 AGENT_USER = FACTS["agent_user"]
 
@@ -71,6 +89,8 @@ VERSION_STAMP = FACTS["version_stamp"]
 # what the guest script answers an unknown subcommand with.
 USAGE_EXIT = FACTS["usage_exit"]
 SSH_UNREACHABLE = 255
+# The hidden command the ssh config runs before an ssh to the box.
+ENSURE_FORWARDS_COMMAND = "_ensure-forwards"
 
 OP_GUEST_SOCK = FACTS["op_guest_sock"]
 AWS_BROKER_GUEST_SOCK = FACTS["aws_broker_guest_sock"]
@@ -90,10 +110,11 @@ LUKS_MAPPER = FACTS["luks_mapper"]
 # Title of the Ed25519 "SSH Key" item in 1Password that unlocks the disk.
 LUKS_KEY_ITEM = "yolobox-disk"
 
-PROXY_SOCKET_UNITS = (
-    FACTS["op_agent_proxy_unit"] + ".socket",
-    FACTS["aws_broker_proxy_unit"] + ".socket",
-)
+# The guest's proxies of the forwarded sockets: each a socket unit, started by
+# a path unit of the same name once its forward exists.
+OP_AGENT_PROXY_UNIT = FACTS["op_agent_proxy_unit"]
+AWS_BROKER_PROXY_UNIT = FACTS["aws_broker_proxy_unit"]
+PROXY_UNITS = (OP_AGENT_PROXY_UNIT, AWS_BROKER_PROXY_UNIT)
 
 
 # The host OS as sys.platform spells it: the one place yo asks. main() turns it

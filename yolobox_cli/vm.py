@@ -134,7 +134,7 @@ def bring_up(
     if run_services:
         # The seed image is up and waits for its bootstrap, so that is said
         # and nothing is served; a bootstrapped box must serve the agent.
-        if sshx.bootstrapped(mux=True):
+        if sshx.operator_master():
             problem = sshx.broken_agent_login()
             if problem is not None:
                 raise YoError(problem)
@@ -367,6 +367,7 @@ def cmd_destroy(args: argparse.Namespace) -> None:
     try:
         with state.box_lock(wait=False) as held:
             destroy(held)
+            state.remove_box_lock(held)
     except common.LockBusy:
         raise box_busy_refusal("Not destroying it.", state.yo_cmd("destroy", "--yes"))
 
@@ -496,6 +497,7 @@ def bootstrap(held: state.HeldBox, args: argparse.Namespace) -> None:
     forwards.ensure_herdr_machine(held, include_present)
 
     sshx.require_agent_account()
+    sshx.operator_master()
     forwards.vm_services()
 
 

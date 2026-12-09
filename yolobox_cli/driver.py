@@ -206,6 +206,17 @@ class Removal(NamedTuple):
     remove: Callable[[HeldBox], None]
 
 
+class BrokenInstance(YoError):
+    """The host tool reports the instance as broken (Lima's `Broken`); the
+    message quotes what it says.
+
+    Every reader of the instance's settings (ssh_facts) raises it, since an
+    instance the tool could not load has no settings to judge. A driver's
+    vm_status() alone turns it back into the status, for the callers that
+    decide by the status and say where to look themselves.
+    """
+
+
 class VmState(enum.Enum):
     """Whether the VM holds its memory: up, off, or something in between that
     only the host tool's own word (VmStatus.word) describes."""
@@ -222,7 +233,7 @@ class VmStatus(NamedTuple):
 
 class SshFacts(NamedTuple):
     """How ssh reaches the box's sshd on this host's loopback as the operator:
-    what yo writes into the instance's ssh.config, and what the initrd probes
+    what yo writes into the instance's ssh config, and what the initrd probes
     dial before that file exists."""
 
     port: int

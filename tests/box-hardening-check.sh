@@ -28,7 +28,8 @@
 # podman, chromium, a nix build, strace -p, the harness binaries, the herdr
 # server's oom_score_adj, the agent's user manager, logind and the system bus
 # answering the agent, rosetta on an aarch64 guest, the Lima guest agent
-# running exactly when Lima's cidata ships it, `yolobox-guest rebuild` present.
+# running exactly when Lima's cidata ships it, the proxy sockets starting
+# themselves once their forwards exist, `yolobox-guest rebuild` present.
 #
 # It stops at the first broken property and names it. There is no python in
 # the box, so socket probes use perl.
@@ -129,7 +130,8 @@ load_facts() {
     . "${FACTS}"
     for key in YOLOBOX_AGENT_USER YOLOBOX_AGENT_UID YOLOBOX_AGENT_GROUPS YOLOBOX_WRAPPERS \
         YOLOBOX_SYSCTLS YOLOBOX_KERNEL_PARAMS YOLOBOX_PROC_OPTIONS YOLOBOX_AGENT_AUTH_SOCK \
-        YOLOBOX_GATEWAY YOLOBOX_GUEST_ADDR YOLOBOX_GUEST_NIC YOLOBOX_AGENT_KEYS_COMMAND YOLOBOX_OP_AGENT_PROXY_UNIT; do
+        YOLOBOX_GATEWAY YOLOBOX_GUEST_ADDR YOLOBOX_GUEST_NIC YOLOBOX_AGENT_KEYS_COMMAND YOLOBOX_OP_AGENT_PROXY_UNIT \
+        YOLOBOX_OP_GUEST_SOCK YOLOBOX_AWS_BROKER_PROXY_UNIT YOLOBOX_AWS_BROKER_GUEST_SOCK; do
         [ -n "${!key:-}" ] || fail "${FACTS} does not set ${key}"
     done
 }
@@ -576,9 +578,11 @@ check_hidepid() {
 # (nix/base.nix) that must hold nothing but the two sockets: no
 # writable system, no homes, no network, unix sockets only. The positive
 # control is that the agent still reaches the agent behind it: ssh-add -L
-# exits 0 with keys, 1 with none, and 2 when the socket is dead. Nothing
-# starts the proxy socket at boot, so the check holds from a `yo ssh` session,
-# which declares the forward and starts the socket, not from a bare login.
+# exits 0 with keys, 1 with the words "The agent has no identities", and 2
+# when the socket is dead; any other exit 1 is something else failing. The
+# proxy socket starts itself once the forward exists
+# (check_proxy_sockets_start), so this holds from a `yo ssh` session, which
+# declares the forward, not from a bare login.
 check_proxy_confined() {
     local unit=${YOLOBOX_OP_AGENT_PROXY_UNIT}.service props want got keys status=0
     props=$(systemctl show -p ProtectSystem,ProtectHome,PrivateNetwork,RestrictAddressFamilies "${unit}") ||
@@ -588,8 +592,38 @@ check_proxy_confined() {
         [ "${got}" = "${want#*=}" ] || fail "${unit} has ${want%%=*}=${got}, want ${want#*=}"
     done
     keys=$(as_agent_bare "SSH_AUTH_SOCK=${YOLOBOX_AGENT_AUTH_SOCK}" "${SYSBIN}/ssh-add" -L 2>&1) || status=$?
-    [ "${status}" -le 1 ] || fail "ssh-add -L through the confined ${unit} exited ${status}: ${keys}"
+    case ${status} in
+    0) ;;
+    1) grep -qF "The agent has no identities" <<<"${keys}" ||
+        fail "ssh-add -L through the confined ${unit} exited 1 without saying the agent has no identities: ${keys}" ;;
+    *) fail "ssh-add -L through the confined ${unit} exited ${status}: ${keys}" ;;
+    esac
     ok "${unit} is confined (strict, no homes, no network, AF_UNIX) and the agent still reaches the forwarded ssh agent"
+}
+
+# Each proxy socket starts by itself: its path unit (nix/base.nix) is active,
+# and once the forward it proxies exists, so is the socket, with no `systemctl
+# start` from anyone. A forward that does not exist is not a failure: yo
+# declares both on every box, but only on its own master, and a box whose
+# master nothing has opened since boot has neither, so a missing one only
+# says the socket has nothing to wait for.
+# $1 is the proxy's unit name, $2 the forward's socket.
+check_proxy_socket_starts() {
+    local name=$1 forward=$2 state
+    state=$(unit_property "${name}.path" ActiveState)
+    [ "${state}" = active ] || fail "${name}.path is ${state}, so ${name}.socket never starts by itself"
+    if [ ! -S "${forward}" ]; then
+        ok "${name}.path is active, and ${forward} does not exist, so ${name}.socket has nothing to start for"
+        return
+    fi
+    state=$(unit_property "${name}.socket" ActiveState)
+    [ "${state}" = active ] || fail "${forward} exists but ${name}.socket is ${state}: nothing started it"
+    ok "${name}.path is active and started ${name}.socket by itself"
+}
+
+check_proxy_sockets_start() {
+    check_proxy_socket_starts "${YOLOBOX_OP_AGENT_PROXY_UNIT}" "${YOLOBOX_OP_GUEST_SOCK}"
+    check_proxy_socket_starts "${YOLOBOX_AWS_BROKER_PROXY_UNIT}" "${YOLOBOX_AWS_BROKER_GUEST_SOCK}"
 }
 
 # sshd's effective settings: sftp by the in-process server (no sftp-server
@@ -1122,6 +1156,7 @@ compat_checks() {
     check_etc_environment
     check_run_mount
     check_guestagent
+    check_proxy_sockets_start
     check_rebuild_helper
 }
 

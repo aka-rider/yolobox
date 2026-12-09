@@ -32,6 +32,7 @@ from . import (
     libvirt_host,
     proc,
     release,
+    sshconfig,
     sshx,
     state,
     ui,
@@ -607,7 +608,8 @@ class LibvirtDriver:
         return driver.port_lock(os.path.join(state.home(), self.instances_dir))
 
     def forward_port(self, guest_port: int) -> int:
-        forwards.open_master()
+        sshconfig.ensure_ssh_config_files()
+        sshx.operator_master()
         with self.port_lock():
             host_port = self.allocate_host_port()
             proc.run(
@@ -746,9 +748,8 @@ class LibvirtDriver:
         # A missing or dead agent never gets here: ssh_agent_identities raises it.
         if not identities:
             raise YoError(
-                "1Password's SSH agent at %s lists no key (it may be locked) — "
-                "unlock 1Password; its %s key logs in to the box"
-                % (sock_path, OPERATOR_KEY_ITEM)
+                "%s (the agent at %s; its %s key logs in to the box)"
+                % (forwards.NO_KEY_NOTICE, sock_path, OPERATOR_KEY_ITEM)
             )
         return agent.unique_key_titled(identities, OPERATOR_KEY_ITEM)
 

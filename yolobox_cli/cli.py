@@ -17,6 +17,7 @@ from . import (
     proc,
     release,
     session,
+    sshconfig,
     sshx,
     state,
     status,
@@ -25,6 +26,7 @@ from . import (
 )
 from .config import (
     DEFAULT_INSTANCE,
+    ENSURE_FORWARDS_COMMAND,
     MAX_PORT,
     MIN_DISK_GIB,
     MIN_DISK_WHY,
@@ -201,9 +203,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     # session: the command talks to the guest, so main() first brings up the
     # operator's ssh master and the reverse forwards it carries, and says so
-    # when it cannot.
-    parser.set_defaults(needs_driver=True, session=False)
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    # when it cannot. ssh_first: the command ssh-es to the box and no other
+    # writer of the ssh config files runs before it (a session command, `up`,
+    # `bootstrap` and `disk-grow` have one), so main() first writes them when
+    # they are missing. `port` is not flagged: on a Mac it refuses before it
+    # touches anything, and Linux's forward_port does it. needs_tool: main()
+    # first checks the host has the driver's tool (limactl, or libvirt's host).
+    parser.set_defaults(
+        needs_driver=True, needs_tool=True, session=False, ssh_first=False
+    )
+    # A metavar of its own: the default lists every command, the hidden one too.
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="command")
 
     def add(name: str, help_text: str, description: str) -> argparse.ArgumentParser:
         sub = subparsers.add_parser(
@@ -245,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     up.set_defaults(func=vm.cmd_up)
 
     down = add("down", "Stop the VM.", "Stop the VM.")
-    down.set_defaults(func=vm.cmd_down)
+    down.set_defaults(func=vm.cmd_down, ssh_first=True)
 
     destroy = add(
         "destroy",
@@ -262,7 +272,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="delete instead of only listing what would be deleted",
     )
-    destroy.set_defaults(func=vm.cmd_destroy)
+    destroy.set_defaults(func=vm.cmd_destroy, ssh_first=True)
 
     status_parser = add(
         "status",
@@ -272,7 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
         "check found something wrong (an unreachable VM, an unencrypted disk,\n"
         "egress rules not in force, a dead forward or broker, version drift).",
     )
-    status_parser.set_defaults(func=status.cmd_status)
+    status_parser.set_defaults(func=status.cmd_status, ssh_first=True)
 
     bootstrap = add(
         "bootstrap",
@@ -331,7 +341,7 @@ def build_parser() -> argparse.ArgumentParser:
     gc.add_argument(
         "--yes", action="store_true", help="apply the reclaim instead of only reporting"
     )
-    gc.set_defaults(func=vm.cmd_gc)
+    gc.set_defaults(func=vm.cmd_gc, ssh_first=True)
 
     disk_grow = add(
         "disk-grow",
@@ -425,7 +435,7 @@ def build_parser() -> argparse.ArgumentParser:
         "config into the VM, then run the guest's own check against every\n"
         "allow-listed profile: AWS_PROFILE=<P> aws sts get-caller-identity.",
     )
-    aws_check.set_defaults(func=session.cmd_aws_check)
+    aws_check.set_defaults(func=session.cmd_aws_check, ssh_first=True)
 
     # Added last: its choices are every command above, and itself.
     help_ = add(
@@ -441,6 +451,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     help_.set_defaults(func=cmd_help, needs_driver=False)
 
+    # Hidden: no help text, so no listing, and after help_, so not its choice.
+    # The ssh config runs it (sshconfig.ensure_forwards_block).
+    ensure_forwards = subparsers.add_parser(ENSURE_FORWARDS_COMMAND, allow_abbrev=False)
+    ensure_forwards.add_argument(
+        "machine", metavar="BOX", type=instance_name, help=argparse.SUPPRESS
+    )
+    # No tool check: the hook runs on every ssh to the box, from a client whose
+    # PATH may lack limactl, and it needs ssh alone.
+    ensure_forwards.set_defaults(
+        func=forwards.cmd_ensure_forwards, needs_tool=False, ssh_first=True
+    )
+
     return parser
 
 
@@ -453,15 +475,19 @@ def main(argv: Sequence[str]) -> int:
         # and its sshd config, and nix/base.nix would refuse it only at the
         # rebuild, after the box was created.
         config.operator_account(release.host_user())
-        state.driver().require_tool()
+        if args.needs_tool:
+            state.driver().require_tool()
+        if args.ssh_first:
+            sshconfig.ensure_ssh_config_files()
         if args.session:
             # The services `yo up` declares, declared again: any session command
             # restores a master, a forward or a broker that died since. A box
             # not bootstrapped yet has none to serve. A session reaches the box
             # without them too: `yo ssh` is the way into a box whose forwards
-            # are broken.
+            # are broken. The ssh config comes first: every ssh yo runs reads it.
             try:
-                if sshx.bootstrapped(mux=True):
+                sshconfig.write_ssh_config()
+                if sshx.operator_master():
                     forwards.vm_services()
             except sshx.Unreachable as lost:
                 # Not up, still in its initrd, or refusing the operator's key:

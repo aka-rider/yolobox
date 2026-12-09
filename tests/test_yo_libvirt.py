@@ -13,6 +13,7 @@ import argparse
 import base64
 import contextlib
 import fcntl
+import fnmatch
 import hashlib
 import io
 import json
@@ -206,6 +207,21 @@ class FakeHost:
             if call[:1] == ["virsh"] and call[3:4] == [subcommand]
         ]
 
+    def show_master_socket(self, running):
+        """The operator master's control socket, as `ssh -O check` finds it: a
+        file that exists while a master runs (a regular file stands in for
+        the socket), and is made anew for each master."""
+        path = Path(self.box.state.operator_control_path())
+        if running and not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        if not running:
+            path.unlink(missing_ok=True)
+
+    def to_agent_master(self, argv):
+        """Whether an `ssh -O` goes to the agent account's master."""
+        return "ControlPath=%s" % self.box.state.agent_control_path() in argv
+
     def run(self, argv, **kwargs):
         argv = list(argv)
         self.calls.append(argv)
@@ -216,11 +232,10 @@ class FakeHost:
             Path(argv[argv.index("-o") + 1]).write_bytes(b"ISO" * 100)
             result = completed()
         elif argv[0] == "ssh" and "check" in argv:
-            running = (
-                self.agent_master_running
-                if "User=agent" in argv
-                else self.master_running
-            )
+            agent = self.to_agent_master(argv)
+            running = self.agent_master_running if agent else self.master_running
+            if not agent:
+                self.show_master_socket(running)
             result = completed(
                 returncode=0 if running else 255,
                 stderr=self.master_output
@@ -237,7 +252,7 @@ class FakeHost:
             else:
                 result = completed(returncode=255, stderr="mux_client_forward: failed")
         elif argv[0] == "ssh" and "exit" in argv:
-            if "User=agent" in argv:
+            if self.to_agent_master(argv):
                 result = completed(returncode=0 if self.agent_master_running else 255)
                 self.agent_master_running &= self.master_survives_exit
             else:
@@ -463,7 +478,7 @@ class LibvirtCase(FakeHome):
             mock.patch.object(self.box.release, "host_user", return_value=OPERATOR),
             mock.patch.object(self.box.shutil, "which", fake_which),
             mock.patch.object(
-                self.box.unlock, "ssh_banner", lambda endpoint: self.host.banner
+                self.box.unlock, "ssh_banner", lambda port: self.host.banner
             ),
         ):
             patcher.start()
@@ -912,6 +927,26 @@ class TestYoPort(LibvirtCase):
             "mirrors the guest's TCP ports 1024-49151", caught.exception.message
         )
 
+    def test_on_a_mac_it_refuses_before_it_asks_limactl_anything(self):
+        box = load_yo("yo_mac_port_asks")
+        self.addCleanup(unload_yo, "yo_mac_port_asks")
+        os.makedirs(box.instance_dir())
+        with (
+            mock.patch.object(box.box.driver, "require_tool"),
+            mock.patch.object(box.box.driver, "vm_status") as asked,
+            self.assertRaises(box.YoError) as caught,
+        ):
+            box.main(["port", "5173"])
+        self.assertEqual(caught.exception.code, 64)
+        asked.assert_not_called()
+
+    def test_a_box_from_before_the_ssh_config_files_has_them_before_its_ssh(self):
+        self.host.tagged_domain("box", 40001)
+        self.assertFalse(os.path.exists(self.box.state.ssh_cfg()))
+        self.run_main("port", "5173")
+        self.assertTrue(os.path.exists(self.box.state.ssh_cfg()))
+        self.assertTrue(os.path.exists(self.box.state.user_ssh_cfg()))
+
 
 class TestOperatorKey(LibvirtCase):
     """The operator's key, read from a real unix socket that plays the agent."""
@@ -996,17 +1031,15 @@ class TestOperatorKey(LibvirtCase):
         self.assert_agent_not_running(caught.exception.message)
         self.assertIn("Connection refused", caught.exception.message)
 
-    def test_an_agent_that_lists_no_key_says_it_may_be_locked_and_names_the_key(self):
+    def test_an_agent_that_lists_no_key_says_the_one_notice_and_names_the_key(self):
         self.agent([])
         with self.assertRaises(self.box.YoError) as caught:
             self.driver.operator_key()
         self.assertTrue(
-            caught.exception.message.startswith(
-                "1Password's SSH agent at %s lists no key (it may be locked)"
-                % self.sock
-            ),
+            caught.exception.message.startswith(self.box.forwards.NO_KEY_NOTICE),
             caught.exception.message,
         )
+        self.assertIn(str(self.sock), caught.exception.message)
         self.assertIn(
             "its yolobox-operator key logs in to the box", caught.exception.message
         )
@@ -1684,6 +1717,12 @@ class TestOwnDomain(LibvirtCase):
 
 
 class TestKeepalive(LibvirtCase):
+    def setUp(self):
+        super().setUp()
+        # The box has yo's ssh config, as any box with a master of yo's does.
+        os.makedirs(self.box.state.instance_dir(), exist_ok=True)
+        Path(self.box.state.ssh_cfg()).touch()
+
     def pid(self, output):
         self.host.master_output = output
         return self.driver.keepalive_pid()
@@ -2108,6 +2147,8 @@ class TestDestroy(LibvirtCase):
         ]
         self.instance_dir = Path(self.box.state.instance_dir())
         (self.instance_dir / "operator.pub").write_text(PUBLIC_KEY)
+        # The box has yo's ssh config, as any box with a master of yo's does.
+        Path(self.box.state.ssh_cfg()).touch()
         self.lock_file = Path(self.box.state.state_dir()) / "box.box.lock"
         self.lines = []
         for patcher in (
@@ -2169,7 +2210,7 @@ class TestDestroy(LibvirtCase):
         agent_exit = next(
             i
             for i, call in enumerate(self.host.calls)
-            if "exit" in call and "User=agent" in call
+            if "exit" in call and self.host.to_agent_master(call)
         )
         self.assertLess(agent_exit, first_virsh_change)
 
@@ -2271,14 +2312,26 @@ class TestDestroy(LibvirtCase):
                 self.assertLessEqual(set(self.host.subcommands()), READS)
         self.assert_the_other_machine_is_untouched()
 
-    def test_the_lock_file_stays_so_a_waiting_yo_and_the_next_one_share_it(self):
+    def test_destroy_deletes_the_boxs_own_lock_file_and_no_other(self):
+        other = self.lock_file.with_name("other.box.lock")
+        other.touch()
         with self.box.state.box_lock(wait=True):
             pass
-        waiting_yo = os.open(self.lock_file, os.O_RDWR)
-        self.addCleanup(os.close, waiting_yo)
-        self.destroy(yes=True)
         self.assertTrue(self.lock_file.exists())
-        self.assertEqual(os.fstat(waiting_yo).st_nlink, 1)
+        self.destroy(yes=True)
+        self.assertFalse(self.lock_file.exists())
+        self.assertTrue(other.exists())
+
+    def test_a_box_with_nothing_left_leaves_no_lock_file_behind(self):
+        self.forget_the_box()
+        self.destroy(yes=True)
+        self.assertFalse(self.lock_file.exists())
+
+    def test_the_listing_leaves_the_lock_file_alone(self):
+        with self.box.state.box_lock(wait=True):
+            pass
+        self.destroy(yes=False)
+        self.assertTrue(self.lock_file.exists())
 
     def test_pieces_that_are_gone_are_skipped_and_the_rest_removed(self):
         del self.host.volumes["yolobox-box-cidata.iso"]
@@ -2302,6 +2355,7 @@ class TestDestroy(LibvirtCase):
         self.assertIn("yolobox-box", self.host.domains)
         self.assertEqual(self.host.calls_of("vol-delete"), [])
         self.assertTrue(self.instance_dir.exists())
+        self.assertTrue(self.lock_file.exists())
 
     def test_a_failing_herdr_removal_is_raised(self):
         self.host.herdr_remove_fails = True
@@ -2561,7 +2615,7 @@ class TestAnSshdYoCannotIdentify(LibvirtCase):
         self.assert_names_the_way_out(vm_lines[0])
         self.assertNotIn("start it with", vm_lines[0])
         # Only the unpinned boot-stage probes ran; the pinned agent probe, which
-        # reads the ssh.config and its known_hosts, did not.
+        # reads yo's ssh config and its known_hosts, did not.
         pinned = [
             argv
             for argv in self.host.calls
@@ -2571,9 +2625,8 @@ class TestAnSshdYoCannotIdentify(LibvirtCase):
 
 
 class TestEnsureSession(LibvirtCase):
-    """`yo port` rides the operator's master alone: it forwards no reverse
-    socket and probes nothing, whether a master answered or a login opened one.
-    A session command declares both reverse forwards."""
+    """Whatever opens the operator's master declares both reverse forwards on
+    it, `yo port` and a session command alike, and probes nothing."""
 
     def setUp(self):
         super().setUp()
@@ -2594,25 +2647,54 @@ class TestEnsureSession(LibvirtCase):
         return line
 
     def reverse_forwards(self):
-        return [
-            argv[argv.index("-R") + 1] for argv in self.host.forwarded if "-R" in argv
-        ]
+        """The distinct `-R` specs asked for: ssh's master carries a forward
+        asked for twice once."""
+        return list(
+            dict.fromkeys(
+                argv[argv.index("-R") + 1]
+                for argv in self.host.forwarded
+                if "-R" in argv
+            )
+        )
 
-    def assert_forwarded_only_the_port(self, printed):
-        (forward,) = self.host.forwarded
-        self.assertEqual(self.reverse_forwards(), [])
-        self.assertIn("127.0.0.1:%s:127.0.0.1:5173" % printed.split(":")[1], forward)
+    def assert_forwarded_both_sockets_then_the_port(self, printed):
+        self.assertEqual(
+            self.reverse_forwards()[0],
+            "/run/yolobox-op/agent.sock:%s" % self.driver.op_sock(),
+        )
+        self.assertEqual(len(self.reverse_forwards()), 2)
+        (port_forward,) = [argv for argv in self.host.forwarded if "-L" in argv]
+        self.assertIn(
+            "127.0.0.1:%s:127.0.0.1:5173" % printed.split(":")[1], port_forward
+        )
+        self.assertIs(self.host.forwarded[-1], port_forward)
 
-    def test_a_master_that_answers_gets_only_the_port_forward(self):
-        self.assert_forwarded_only_the_port(self.port())
+    def test_a_master_that_answers_gets_both_reverse_forwards_and_the_port_forward(
+        self,
+    ):
+        self.assert_forwarded_both_sockets_then_the_port(self.port())
         self.assertEqual([argv for argv in self.host.calls if "exit" in argv], [])
+
+    def test_a_master_that_carries_the_forwards_is_asked_for_them_again(self):
+        self.port()
+        self.host.forwarded.clear()
+        self.port()
+        self.assertEqual(len(self.reverse_forwards()), 2)
+
+    def test_a_new_master_after_the_old_one_died_gets_them_again(self):
+        self.port()
+        self.host.master_running = False
+        self.host.calls.clear()
+        self.host.forwarded.clear()
+        self.port()
+        self.assertEqual(len(self.reverse_forwards()), 2)
 
     def test_a_dead_1password_forward_does_not_keep_the_port_from_forwarding(self):
         self.host.sshd = lambda argv: (
             (2, "agent failed") if "ssh-add" in argv[-1] else (0, "")
         )
         self.host.master_session = (0, "")
-        self.assert_forwarded_only_the_port(self.port())
+        self.assert_forwarded_both_sockets_then_the_port(self.port())
         asked = [argv[-1] for argv in self.host.calls if argv[0] == "ssh"]
         self.assertEqual([a for a in asked if "ssh-add" in a or "systemctl" in a], [])
 
@@ -2640,9 +2722,9 @@ class TestEnsureSession(LibvirtCase):
         self.assertEqual(fresh, [])
         self.assertEqual(len(self.reverse_forwards()), 2)
 
-    def test_with_no_master_a_login_opens_one_and_only_the_port_is_forwarded(self):
+    def test_with_no_master_a_login_opens_one_and_both_forwards_follow(self):
         self.host.master_running = False
-        self.assert_forwarded_only_the_port(self.port())
+        self.assert_forwarded_both_sockets_then_the_port(self.port())
         self.assertTrue(self.host.master_running)
 
 
@@ -2865,7 +2947,7 @@ class ExistingBoxCase(LibvirtCase):
                 (self.box.sshconfig, "write_ssh_config", "write_ssh_config"),
                 (self.box.guest, "ensure_guest_known_hosts", "known_hosts"),
                 (self.box.forwards, "vm_services", "vm_services"),
-                (self.box.sshx, "bootstrapped", "bootstrapped"),
+                (self.box.sshx, "operator_master", "operator_master"),
                 (self.box.sshx, "broken_agent_login", "broken_agent_login"),
             ):
                 stubs[key] = stack.enter_context(mock.patch.object(target, name))
@@ -3651,7 +3733,7 @@ class TestVmUpCreatesAtTheAskedSize(LibvirtCase):
             mock.patch.object(self.box.sshconfig, "write_ssh_config"),
             mock.patch.object(self.box.guest, "ensure_guest_known_hosts"),
             mock.patch.object(self.box.forwards, "vm_services"),
-            mock.patch.object(self.box.sshx, "bootstrapped", return_value=False),
+            mock.patch.object(self.box.sshx, "operator_master", return_value=False),
             mock.patch.object(self.box.ui, "err") as err,
         ):
             error, passphrase, create = self.up(
@@ -4494,9 +4576,14 @@ class TestDriverChoice(unittest.TestCase):
         self.assertTrue(
             box.instance_dir().endswith(".local/state/yolobox/instances/e2e")
         )
-        self.assertTrue(
-            box.ssh_cfg().endswith("/.local/state/yolobox/instances/e2e/ssh.config")
-        )
+        # The Include line in ~/.ssh/config reaches the file with the hook.
+        patterns = box.SSH_CONFIG_INCLUDE_LINE.split()[1:]
+        home = os.path.expanduser("~")
+        reached = [
+            p for p in patterns if fnmatch.fnmatch(box.user_ssh_cfg(), home + p[1:])
+        ]
+        self.assertEqual(len(reached), 1, patterns)
+        self.assertNotEqual(box.ssh_cfg(), box.user_ssh_cfg())
 
     def test_an_unknown_platform_is_refused(self):
         box, name = load_libvirt_yo()

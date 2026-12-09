@@ -179,7 +179,7 @@ class TestSeveralInstancesCoexist(FakeHome):
             self.write_ssh_config(box)
         for box in self.boxes:
             text = self.read_ssh_config(box)
-            self.assertIn("Match host %s user agent" % box.box.vm_host, text)
+            self.assertIn("Match originalhost %s user agent" % box.box.vm_host, text)
             self.assertIn('ControlPath "%s"' % box.agent_control_path(), text)
             self.assertIn("Host %s\n" % box.box.herdr_alias, text)
             self.assertIn("Port %d" % self.port_of(box), text)
@@ -206,8 +206,11 @@ class TestSeveralInstancesCoexist(FakeHome):
             # Absolute, so the test holds whichever home ssh expands ~ against.
             handle.write(yo.SSH_CONFIG_INCLUDE_LINE.replace("~", self.home) + "\n")
         self.assertEqual(
-            [box.ssh_config_reaches_box() for box in self.boxes],
-            [True] * len(self.boxes),
+            [
+                (reach.hooked, reach.legacy)
+                for reach in (box.ssh_config_reach() for box in self.boxes)
+            ],
+            [(True, False)] * len(self.boxes),
         )
 
 
@@ -269,8 +272,8 @@ class TestSshPort(unittest.TestCase):
     def test_the_listener_check_refuses_a_port_past_the_last_one_with_the_remedy(
         self,
     ):
-        # ssh.config is lima's own file, so the port read from it gets the
-        # bounds ssh_port() gives the one read from limactl.
+        # A port read from lima's own config gets the bounds ssh_port() gives
+        # the one read from limactl.
         with as_instance(INSTANCE_B), hostagent_holds_the_port():
             yo.LIMA.verify_vm_listener(65535)
             for port in (65536, 70000):
@@ -416,7 +419,7 @@ class VmUpOnLima(unittest.TestCase):
                 (yo.sshconfig, "write_ssh_config"),
                 (yo.guest, "ensure_guest_known_hosts"),
                 (yo.forwards, "vm_services"),
-                (yo.sshx, "bootstrapped"),
+                (yo.sshx, "operator_master"),
                 (yo.sshx, "broken_agent_login"),
                 (yo.ui, "err"),
                 (yo.ui, "out"),

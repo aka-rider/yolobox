@@ -4,8 +4,13 @@ or streamed line by line, each behind the guest prefix. Nothing here skips: a
 Python with a working `subprocess` is all it needs."""
 
 import io
+import os
+import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -162,6 +167,88 @@ class TestAGuestSessionsOutputIsCapped(unittest.TestCase):
         self.assertEqual(completed.returncode, 3)
 
 
+class TestAGuestSessionGivenATimeout(unittest.TestCase):
+    """A session through a master whose box is paused never ends, and the
+    master holds its pipes; a timeout ends it all the same."""
+
+    def test_a_session_that_ends_in_time_is_its_result(self):
+        printing = python_printing("o\n", "e\n", 3)
+        completed = yo.run(printing, guest="agent", timeout=60)
+        self.assertEqual(
+            (completed.returncode, completed.stdout, completed.stderr),
+            (3, "o\n", "e\n"),
+        )
+
+    def ended_by_its_timeout(self, argv, timeout):
+        """The RunTimeout that `argv`, run as a guest session with `timeout`,
+        ended with. A thread bounds the test, not the code: a session the
+        timeout cannot end hangs."""
+        raised = []
+
+        def session():
+            try:
+                yo.run(argv, guest="agent", timeout=timeout)
+            except yo.YoError as ended:
+                raised.append(ended)
+
+        worker = threading.Thread(target=session, daemon=True)
+        worker.start()
+        worker.join(60)
+        self.assertFalse(worker.is_alive(), "the session outlived its timeout")
+        (timed_out,) = raised
+        self.assertIsInstance(timed_out, yo.RunTimeout, timed_out.message)
+        self.assertIn("did not finish within", timed_out.message)
+        return timed_out
+
+    def test_a_session_that_never_ends_is_killed_though_another_holds_its_pipes(self):
+        # The child stops itself, and a child of its own keeps the pipes open,
+        # as an ssh mux client's master does after the client dies. That
+        # holder connects to the test first, so the test knows it holds them,
+        # and ends when the test closes the connection.
+        directory = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(shutil.rmtree, directory)
+        address = os.path.join(directory, "s")
+        listener = socket.socket(socket.AF_UNIX)
+        self.addCleanup(listener.close)
+        listener.bind(address)
+        listener.listen(1)
+        listener.settimeout(60)
+        hangs = [
+            sys.executable,
+            "-c",
+            "import os, signal, socket, sys\n"
+            "if os.fork() == 0:\n"
+            "    holder = socket.socket(socket.AF_UNIX)\n"
+            "    holder.connect(sys.argv[1])\n"
+            "    holder.recv(1)\n"
+            "    os._exit(0)\n"
+            "os.kill(os.getpid(), signal.SIGSTOP)\n",
+            address,
+        ]
+        raised = []
+
+        def session():
+            raised.append(self.ended_by_its_timeout(hangs, 3))
+
+        worker = threading.Thread(target=session, daemon=True)
+        worker.start()
+        holder, _ = listener.accept()
+        self.addCleanup(holder.close)
+        worker.join(60)
+        self.assertEqual(len(raised), 1)
+
+    def test_a_session_that_prints_without_a_pause_is_killed_at_its_timeout(self):
+        # Read a byte at a time, its pipe always holds more, so only a deadline
+        # judged before every read ends it before the capture cap does.
+        prints = [
+            sys.executable,
+            "-c",
+            "import os\nchunk = b'x' * 65536\nwhile True:\n    os.write(1, chunk)\n",
+        ]
+        with mock.patch.object(yo.proc, "GUEST_LINE_LIMIT", 1):
+            self.ended_by_its_timeout(prints, 0.2)
+
+
 class TestAStreamedSessionShowsEveryLineBehindThePrefix(unittest.TestCase):
     def streamed(self, argv):
         stdout, stderr = io.StringIO(), io.StringIO()
@@ -225,7 +312,7 @@ class TestAStatusLineQuotesWhatTheBoxAnswered(unittest.TestCase):
         status = yo.status.GuestStatus("fstype=x\nok: disk: /dev/vda2 is crypto_LUKS\n")
         (line,) = [
             line
-            for line in yo.status.guest_lines(status)
+            for line in yo.status.guest_lines(status, {})
             if line.text.startswith("disk:")
         ]
         self.assertTrue(line.warning)
@@ -239,7 +326,7 @@ class TestAStatusLineQuotesWhatTheBoxAnswered(unittest.TestCase):
         )
         proxy = [
             line
-            for line in yo.status.guest_lines(status)
+            for line in yo.status.guest_lines(status, {})
             if line.text.startswith("proxy:")
         ]
         self.assertEqual(len(proxy), 1)

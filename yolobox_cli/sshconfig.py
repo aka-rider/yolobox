@@ -1,16 +1,28 @@
-"""The ssh config file yo writes per machine and the Include line in the user's own config."""
+"""The ssh config files yo writes per machine and the Include line in the user's own config."""
 
 from __future__ import annotations
 
 import os
 import re
+import shlex
+import shutil
 import stat
 import sys
+from dataclasses import dataclass
 from typing import List
 
 from . import common, proc, state, ui
-from .config import AGENT_USER, FILE_MODE_PRIVATE, LOOPBACK, SSH_CONFIG_INCLUDE_LINE
-from .driver import SshFacts
+from .config import (
+    AGENT_USER,
+    ENSURE_FORWARDS_COMMAND,
+    FILE_MODE_PRIVATE,
+    LOOPBACK,
+    SCRIPT_DIR,
+    SSH_CONFIG_INCLUDE_LINE,
+    SSH_HOST_KEY_TYPES,
+    YO_LAUNCHER,
+)
+from .driver import BrokenInstance, SshFacts
 from .ui import YoError
 
 
@@ -22,12 +34,14 @@ STAGE2_ALIVE_COUNT_MAX = 8
 
 
 # A public host key, as the guest's sshd writes it: the key type of one of
-# the two host keys NixOS generates (rsa and ed25519; neither the box nor the
-# seed image asks for another) and its base64 blob. The fetch runs in the
-# guest's shell, so the text is whatever answered. A known_hosts marker
+# the host keys the box declares (SSH_HOST_KEY_TYPES, read by guest.py from
+# exactly those files) and its base64 blob. The fetch runs in the guest's
+# shell, so the text is whatever answered. A known_hosts marker
 # (@cert-authority, @revoked) or a second host pattern must not land in the
 # file yo trusts later, and a line that is not a host key fails the fetch.
-HOST_KEY_TYPE_RE = re.compile(r"ssh-(?:rsa|ed25519)")
+HOST_KEY_TYPE_RE = re.compile(
+    "ssh-(?:%s)" % "|".join(re.escape(t) for t in SSH_HOST_KEY_TYPES)
+)
 HOST_KEY_BLOB_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 
 
@@ -50,12 +64,48 @@ def ssh_opt(key: str, value: str) -> List[str]:
 
 
 def quoted(value: str) -> str:
-    """A path as an ssh config line takes it: double-quoted (a blank would end it)."""
-    if '"' in value:
+    """A value as an ssh config line takes it: double-quoted, since a blank
+    would end it, and a backslash doubled, since ssh reads `\\\\`, `\\'` and
+    `\\"` inside the quotes as escapes. A double quote is refused, so no
+    value needs that last escape, and so is a control character, which no
+    line can hold."""
+    if '"' in value or any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
         raise YoError(
-            "%r cannot be written into ssh.config: it holds a double quote" % value
+            "%r cannot be written into an ssh config: it holds a double quote or a "
+            "control character" % value
         )
-    return '"%s"' % value
+    return '"%s"' % value.replace("\\", "\\\\")
+
+
+# What a shell takes as itself, unquoted; every other ASCII character is
+# escaped with a backslash. A character past ASCII is no shell syntax.
+SHELL_PLAIN_RE = re.compile(r"[A-Za-z0-9@%+=:,./_-]")
+
+
+def shell_word(word: str) -> str:
+    """`word` as the shell reads it back, each special character behind a
+    backslash. Never a quote character the shell itself adds, so the hook
+    command holds a double quote only where `word` does (quoted refuses it)."""
+    return "".join(
+        char if ord(char) > 0x7F or SHELL_PLAIN_RE.fullmatch(char) else "\\" + char
+        for char in word
+    )
+
+
+def ssh_logged(text: str) -> str:
+    """`text` as ssh's -v log shows it under LC_ALL=C, which proc.run sets for
+    every tool: a backslash doubled, a byte past ASCII in octal. OpenSSH's log
+    runs every line through strnvis (VIS_SAFE | VIS_OCTAL), which would keep a
+    UTF-8 character whole in a UTF-8 locale."""
+
+    def shown(byte: int) -> str:
+        if byte == ord("\\"):
+            return "\\\\"
+        if byte < 0x80:
+            return chr(byte)
+        return "\\%03o" % byte
+
+    return "".join(shown(byte) for byte in text.encode("utf-8", "surrogateescape"))
 
 
 def host_block(host: str, facts: SshFacts, user: str, control_path: str) -> List[str]:
@@ -98,13 +148,62 @@ def host_block(host: str, facts: SshFacts, user: str, control_path: str) -> List
     ]
 
 
-def ssh_config_text(facts: SshFacts) -> str:
-    """The instance's ssh.config: the operator's block under the ssh alias, the
-    agent role's own master, and herdr's alias as the agent."""
+def hook_launcher() -> str:
+    """The yo the hook runs: this very yo, by a path that outlives an upgrade.
+    The `yo` on PATH when it is this one (its real path is the launcher's), as
+    typed there: brew's and nix's PATH entries are links that follow every
+    upgrade. Else the launcher the build names (YO_LAUNCHER), else the one
+    beside this package. Never another yo that PATH happens to find first, and
+    never a relative one (a relative PATH entry), which ssh's shell would look
+    up from wherever the ssh runs."""
+    launcher = YO_LAUNCHER or str(SCRIPT_DIR / "yo")
+    on_path = shutil.which("yo")
+    if (
+        on_path is not None
+        and os.path.isabs(on_path)
+        and os.path.realpath(on_path) == os.path.realpath(launcher)
+    ):
+        return on_path
+    return launcher
+
+
+def hook_command() -> str:
+    """The shell command of the hook, as ssh runs it."""
+    return "%s %s %s; exit 1" % (
+        shell_word(hook_launcher()),
+        ENSURE_FORWARDS_COMMAND,
+        shell_word(state.box.name),
+    )
+
+
+def ensure_forwards_block() -> List[str]:
+    """Runs `yo _ensure-forwards` before an ssh to any name of the box, so the
+    forwards exist whoever connects (a herdr pane, an editor, a bare ssh).
+
+    `Match exec` runs its command for its side effect: the `exit 1` makes the
+    Match never apply, so no keyword hangs on it. No `final`: a `Match final`
+    anywhere makes ssh read its whole config a second time for every host,
+    under the Hostname the first pass set, so a user's block keyed on a real
+    hostname would apply to an alias that never named it. Without it, an ssh
+    with `CanonicalizeHostname` runs the hook in both its passes, and the
+    second finds the master and the forwards in place. `originalhost` is the
+    name as typed, which no Hostname line above the Include rewrites. The
+    command goes through the shell, and ssh expands %-tokens in it first: a
+    literal % is spelled %%."""
+    names = [state.box.vm_host, state.box.herdr_alias]
+    return [
+        "Match originalhost %s exec %s"
+        % (",".join(names), quoted(hook_command().replace("%", "%%")))
+    ]
+
+
+def ssh_config_blocks(facts: SshFacts) -> List[List[str]]:
+    """The blocks of both ssh config files: the agent role's own master, the
+    operator's block under the ssh alias, and herdr's alias as the agent."""
     agent_block = [
         # ssh keeps the first value it sees per keyword, so this block beats
         # the Host block below it: the agent role has its own master.
-        "Match host %s user %s" % (state.box.vm_host, AGENT_USER),
+        "Match originalhost %s user %s" % (state.box.vm_host, AGENT_USER),
         "  ControlPath %s" % quoted(state.agent_control_path()),
     ]
     # Never share yo's own multiplexed master: OpenSSH's mux client does not
@@ -117,18 +216,61 @@ def ssh_config_text(facts: SshFacts) -> str:
         facts.user,
         state.operator_control_path(),
     )
-    return "\n".join(agent_block + [""] + operator_block + [""] + herdr_block) + "\n"
+    return [agent_block, operator_block, herdr_block]
+
+
+def config_text(blocks: List[List[str]]) -> str:
+    return "\n\n".join("\n".join(block) for block in blocks) + "\n"
 
 
 def write_ssh_config() -> None:
-    """Write this machine's ssh.config from the driver's facts, when it differs.
+    """Write this machine's two ssh config files from the driver's facts, each
+    when it differs: yo's own (state.ssh_cfg), and the one ~/.ssh/config
+    includes (state.user_ssh_cfg), the same blocks under the hook. The one
+    writer, and every yo command that writes or checks the ssh config comes
+    here, so a hook that names a yo an upgrade removed is written anew."""
+    blocks = ssh_config_blocks(state.driver().ssh_facts())
+    for path, text in (
+        (state.ssh_cfg(), config_text(blocks)),
+        (state.user_ssh_cfg(), config_text([ensure_forwards_block()] + blocks)),
+    ):
+        current = proc.read_text_file(path, errors="surrogateescape")
+        if current != text:
+            proc.atomic_write(path, text, FILE_MODE_PRIVATE)
 
-    The one writer: on a Mac lima regenerates the file in its own shape at
-    every start, and this puts yo's back after the start."""
-    wanted = ssh_config_text(state.driver().ssh_facts())
-    current = proc.read_text_file(state.ssh_cfg(), errors="surrogateescape")
-    if current != wanted:
-        proc.atomic_write(state.ssh_cfg(), wanted, FILE_MODE_PRIVATE)
+
+def written_port() -> int:
+    """The box's port as yo's own ssh config names it, by ssh's own reading of
+    the file: the port every ssh yo runs dials, known with ssh alone, without
+    the driver's tool."""
+    argv = ["ssh", "-G", "-F", state.ssh_cfg(), state.box.vm_host]
+    resolved = proc.checked(proc.run(argv), shlex.join(argv))
+    for line in resolved.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        if key == "port" and value.isdigit():
+            return int(value)
+    raise YoError("%s printed no port" % shlex.join(argv))
+
+
+def ensure_ssh_config_files() -> None:
+    """Both ssh config files, written when either is missing on a box that
+    exists, whatever its state: every ssh yo runs reads yo's own (-F), `yo
+    destroy` and `yo status` included, so a box that a yo from before them made
+    has them before any command's first ssh. Nothing is spawned while both
+    exist, or while the machine has no instance directory (never made here:
+    `yo up` creates it and writes them). A box the host has no record of, or a
+    broken instance, whose facts cannot be read, gets none: the command that
+    follows says why."""
+    if os.path.exists(state.ssh_cfg()) and os.path.exists(state.user_ssh_cfg()):
+        return
+    if not os.path.isdir(state.instance_dir()):
+        return
+    if state.driver().vm_status() is None:
+        return
+    try:
+        write_ssh_config()
+    except BrokenInstance:
+        return
 
 
 def known_hosts_lines(pubkeys: str) -> List[str]:
@@ -157,7 +299,7 @@ def known_hosts_lines(pubkeys: str) -> List[str]:
     return lines
 
 
-# The one opt-out from the pin written into ssh.config. A command-line -o
+# The one opt-out from the pin written into the ssh config. A command-line -o
 # outranks the file, so these beat the pin's three keywords.
 FIRST_CONTACT_OPTS = [
     "-o",
@@ -169,20 +311,45 @@ FIRST_CONTACT_OPTS = [
 ]
 
 
-def ssh_config_reaches_box() -> bool:
-    """Whether a bare `ssh <vm_host>` uses this machine's ssh.config: ssh itself
-    reads ~/.ssh/config and says which known_hosts and which name in it it
-    would pin against.
+# The Include line an older yo asked for. It reaches the instance's
+# `ssh.config`: Lima's own on a Mac, whose block then follows yo's, and on Linux
+# a file no yo writes any more, which has no hook.
+LEGACY_INCLUDE_LINE = (
+    "Include ~/.local/state/yolobox/instances/*/ssh.config ~/.lima/*/ssh.config"
+)
+
+
+def legacy_ssh_cfg() -> str:
+    return os.path.join(state.instance_dir(), "ssh.config")
+
+
+@dataclass(frozen=True)
+class Reach:
+    """What a bare `ssh <vm_host>` reads: `hooked`, the hook of the file
+    ~/.ssh/config should include (user.ssh.config) and yo's pin after it, and
+    `legacy`, the instance's ssh.config, which the older Include line reaches."""
+
+    hooked: bool
+    legacy: bool
+
+
+def ssh_config_reach() -> Reach:
+    """What a bare `ssh <vm_host>` reads, by ssh's own account: `ssh -v -G`
+    reads ~/.ssh/config, names each file it reads and each Match exec command
+    it would run (in its log's escaping, ssh_logged), and says which known_hosts and which name in it it would pin
+    against. It runs no hook: the exec runs in $SHELL, here `false`, which
+    runs nothing and fails the Match as the hook's `exit 1` does.
 
     Asking ssh, not grepping, gets right what a grep cannot: a commented line,
     a glob, several paths on one Include, and an Include after a Host or Match
-    line, which applies only to that block. False when the file is missing; an
-    ssh that refuses the file (a bad keyword, loose permissions) is an error."""
+    line, which applies only to that block. Neither when the file is missing;
+    an ssh that refuses the file (a bad keyword, loose permissions) is an
+    error."""
     config_path = os.path.join(state.home(), ".ssh", "config")
     try:
         info = os.stat(config_path)
     except FileNotFoundError:
-        return False
+        return Reach(hooked=False, legacy=False)
     # A bare ssh refuses a ~/.ssh/config that is group- or world-writable or
     # owned by another account, but `ssh -F` checks no permissions, so the
     # rule is ssh's own (secure_permissions in OpenSSH's misc.c), applied here.
@@ -198,19 +365,29 @@ def ssh_config_reaches_box() -> bool:
             "a bare ssh refuses it; fix it with: chmod go-w %s"
             % (config_path, stat.S_IMODE(info.st_mode), config_path)
         )
-    completed = proc.run(["ssh", "-F", config_path, "-G", state.box.vm_host])
+    shell = proc.require_tool("false", "it is part of coreutils")
+    completed = proc.run(
+        ["ssh", "-v", "-F", config_path, "-G", state.box.vm_host],
+        env=dict(os.environ, SHELL=shell),
+    )
+    logged = completed.stderr.splitlines()
     if completed.returncode != 0:
+        said = "\n".join(line for line in logged if not line.startswith("debug"))
         raise YoError(
             "ssh cannot read %s: %s"
-            % (
-                config_path,
-                completed.stderr.strip() or "exit %d" % completed.returncode,
-            )
+            % (config_path, said.strip() or "exit %d" % completed.returncode)
         )
     effective = completed.stdout.splitlines()
-    return (
-        "userknownhostsfile %s" % state.known_hosts_path() in effective
-        and "hostkeyalias %s" % state.box.vm_host in effective
+    return Reach(
+        hooked=(
+            "debug1: Executing command: '%s'" % ssh_logged(hook_command()) in logged
+            and "userknownhostsfile %s" % state.known_hosts_path() in effective
+            and "hostkeyalias %s" % state.box.vm_host in effective
+        ),
+        legacy=(
+            "debug1: Reading configuration data %s" % ssh_logged(legacy_ssh_cfg())
+            in logged
+        ),
     )
 
 
@@ -219,7 +396,7 @@ def add_ssh_config_include() -> None:
     host shares: under the host's lock on that file, read again after taking
     it, so two yo commands neither add it twice nor drop an edit."""
     with common.held_flock(os.path.join(state.state_dir(), "ssh-config.lock"), True):
-        if not ssh_config_reaches_box():
+        if not ssh_config_reach().hooked:
             prepend_ssh_config_include()
 
 
@@ -248,37 +425,62 @@ def prepend_ssh_config_include() -> None:
 
 
 def ensure_ssh_config_include(refuse: bool) -> bool:
-    """True when ~/.ssh/config reaches the VM's file; False when declined and not refusing."""
-    if ssh_config_reaches_box():
+    """True when ~/.ssh/config reaches the box's ssh config on this host, and
+    the older Include line no longer does; False when not and not refusing.
+    The files are written first (when they differ), so what ssh reads names
+    this yo. The older line is the operator's to replace: yo names it and the
+    line that takes its place, and edits nothing."""
+    write_ssh_config()
+    reach = ssh_config_reach()
+    if reach.legacy:
+        say_replace_legacy_include()
+    elif reach.hooked:
         return True
-
-    if sys.stdin.isatty():
+    elif sys.stdin.isatty() and offer_ssh_config_include():
+        return True
+    else:
         ui.err(
-            "yo: ~/.ssh/config does not reach the VM's ssh config, so Zed, VS Code, herdr"
-        )
-        ui.err(
-            "    and a bare `ssh %s` cannot resolve the host. yo can add one line, at the"
+            "yo: add this line to the top of ~/.ssh/config, above any Host or Match"
+            " line, so ssh %s, Zed, VS Code and herdr can find the VM:"
             % state.box.vm_host
         )
-        ui.err(
-            "    top, that serves every machine on this host (an Include below a Host or"
-        )
-        ui.err("    Match line applies only to that block):")
-        ui.err("        %s" % SSH_CONFIG_INCLUDE_LINE)
-        try:
-            answer = input("    Add it to ~/.ssh/config now? [y/N] ").strip().lower()
-        except EOFError:
-            answer = ""
-        if answer in ("y", "yes"):
-            add_ssh_config_include()
-            ui.out("yo: added '%s' to ~/.ssh/config" % SSH_CONFIG_INCLUDE_LINE)
-            return True
-
-    ui.err(
-        "yo: add this line to the top of ~/.ssh/config, above any Host or Match line, so"
-        " ssh %s, Zed, VS Code and herdr can find the VM:" % state.box.vm_host
-    )
-    ui.err("    %s" % SSH_CONFIG_INCLUDE_LINE)
+        ui.err("    %s" % SSH_CONFIG_INCLUDE_LINE)
     if refuse:
         raise YoError(None, code=1)
     return False
+
+
+def say_replace_legacy_include() -> None:
+    ui.err(
+        "yo: ~/.ssh/config still includes %s through an older yo's line, so ssh %s,"
+        % (legacy_ssh_cfg(), state.box.vm_host)
+    )
+    ui.err("    Zed, VS Code and herdr read that file too. Delete this line:")
+    ui.err("        %s" % LEGACY_INCLUDE_LINE)
+    ui.err("    and put this one at the top, above any Host or Match line:")
+    ui.err("        %s" % SSH_CONFIG_INCLUDE_LINE)
+
+
+def offer_ssh_config_include() -> bool:
+    """Whether the operator, asked, had yo add the Include line."""
+    ui.err(
+        "yo: ~/.ssh/config does not reach the box's ssh config, so Zed, VS Code, herdr"
+    )
+    ui.err(
+        "    and a bare `ssh %s` cannot resolve the host. yo can add one line, at the"
+        % state.box.vm_host
+    )
+    ui.err(
+        "    top, that serves every machine on this host (an Include below a Host or"
+    )
+    ui.err("    Match line applies only to that block):")
+    ui.err("        %s" % SSH_CONFIG_INCLUDE_LINE)
+    try:
+        answer = input("    Add it to ~/.ssh/config now? [y/N] ").strip().lower()
+    except EOFError:
+        answer = ""
+    if answer not in ("y", "yes"):
+        return False
+    add_ssh_config_include()
+    ui.out("yo: added '%s' to ~/.ssh/config" % SSH_CONFIG_INCLUDE_LINE)
+    return True

@@ -264,6 +264,13 @@ jobs:
           test "$($NIX_EVAL --raw "$settings.containers.log_driver")" = k8s-file
           test "$($NIX_EVAL --raw "$settings.engine.events_logger")" = file
 
+      # A terminal without a terminfo entry makes every login print an error,
+      # and the package list is the only place a dropped option shows.
+      - name: Check the box ships Ghostty's terminfo
+        run: |
+          $NIX_EVAL --json .#nixosConfigurations.yolobox.config.environment.systemPackages \
+            --apply 'ps: map (p: "${p.name}/${p.outputName}") ps' | grep -E '"ghostty-[0-9.]+/terminfo"' >/dev/null
+
       # The module list and the sysctls are plain strings in the config, so a
       # dropped line would still evaluate. Pin the two that matter most.
       - name: Check the hardening settings are present

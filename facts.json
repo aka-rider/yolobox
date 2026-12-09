@@ -46,6 +46,7 @@
   "nix_env_flake_ref": "YOLOBOX_FLAKE_REF",
   "nix_env_skip_local_nix": "YOLOBOX_SKIP_LOCAL_NIX",
   "profile_name_re": "[A-Za-z0-9][A-Za-z0-9._-]*",
+  "ssh_host_key_types": ["rsa", "ed25519"],
   "gc_build_dirs": ["node_modules", "target", ".next"],
   "gc_removed_outright": ["node_modules", ".venv"],
   "vm_user": "yolobox-vm",

@@ -30,8 +30,8 @@ in
   };
 
   # herdr fixes the panes' agent fallback when its server starts, which is
-  # before yo starts the agent socket, so the box holds its own registration
-  # instead of relying on a host client's.
+  # before the forwarded agent socket exists, so the box holds its own
+  # registration instead of relying on a host client's.
   systemd.user.paths.herdr-agent-lease = yolobox.agentUnit {
     description = "Start the herdr agent lease once the agent socket exists";
     wantedBy = [ "default.target" ];

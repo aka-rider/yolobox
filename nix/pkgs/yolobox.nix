@@ -49,10 +49,14 @@ stdenvNoCC.mkDerivation {
     ${if stdenvNoCC.hostPlatform.isDarwin then darwinFiles else linuxFiles}
     # The commit too, so a yo built from main builds that very tree, not the
     # tag .version names (release.own_release_ref). Brew patches only the
-    # version: a release tarball has no commit to stamp.
+    # version: a release tarball has no commit to stamp. The launcher is the
+    # wrapper below, so a profile's bin/yo, which links to it, is the path the
+    # ssh config's hook runs (sshconfig.hook_launcher). Without such a link on
+    # PATH the hook names this store path, which a garbage collection deletes.
     substituteInPlace "$out/libexec/yolobox/yolobox_cli/config.py" \
       --replace-fail 'YO_VERSION = "dev"' 'YO_VERSION = "${version}"' \
-      --replace-fail 'YO_SOURCE_REV = "dev"' 'YO_SOURCE_REV = "${sourceRev}"'
+      --replace-fail 'YO_SOURCE_REV = "dev"' 'YO_SOURCE_REV = "${sourceRev}"' \
+      --replace-fail 'YO_LAUNCHER = ""' "YO_LAUNCHER = \"$out/bin/yo\""
 
     patchShebangs "$out/libexec/yolobox/yo" "$out/libexec/yolobox/aws-broker"
 

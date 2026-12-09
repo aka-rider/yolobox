@@ -5,7 +5,8 @@
 #   bash tests/box-libvirt-check.sh NAME
 #
 # NAME is the instance name, as for `yo -m NAME`. It reaches the box over the
-# instance's own ssh.config, so it works before the agent account exists.
+# instance's own yo.ssh.config, yo's file without the hook that declares the
+# forwards, so it works before the agent account exists.
 #
 # What it checks, in order, and stops at the first broken property:
 #   (a) libvirt's SELinux label of the domain: svirt_t, a category pair, enforcing
@@ -75,7 +76,7 @@ if [ "$#" -ne 1 ]; then
 fi
 NAME=$1
 DOMAIN="yolobox-${NAME}"
-SSH_CONFIG="${HOME}/.local/state/yolobox/instances/${NAME}/ssh.config"
+SSH_CONFIG="${HOME}/.local/state/yolobox/instances/${NAME}/yo.ssh.config"
 SSH_HOST="lima-${NAME}"
 [ -f "${SSH_CONFIG}" ] || fail "${SSH_CONFIG} is missing: run yo -m ${NAME} up first"
 

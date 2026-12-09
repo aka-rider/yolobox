@@ -60,6 +60,15 @@ def quoted_line(line: str) -> str:
     return GUEST_LINE_PREFIX + common.sanitize(line)
 
 
+def last_line(text: str) -> str:
+    """The last non-blank line of `text`, as one shown line; "" when there is
+    none. What a tool's closing words say, without the banner above them: ssh's
+    REMOTE HOST IDENTIFICATION HAS CHANGED box ends with the one line that
+    names the verdict."""
+    lines = [line.strip() for line in common.sanitize(text).splitlines()]
+    return shown(next((line for line in reversed(lines) if line), ""))
+
+
 def quoted_block(text: str) -> str:
     """`text`, what a guest printed, as lines a message can carry: each prefixed with
     GUEST_LINE_PREFIX, control bytes replaced, cut after QUOTED_BLOCK_MAX_LINES lines

@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 import shutil
-from typing import Callable, List, Optional, Tuple, TypeVar
+import subprocess
+from typing import Callable, List, Mapping, Optional, Tuple, TypeVar
 
 from . import (
     aws,
@@ -25,7 +26,7 @@ from .config import (
     LUKS_DEVICE,
     MIB,
     NETWORK_READY_UNIT,
-    PROXY_SOCKET_UNITS,
+    PROXY_UNITS,
 )
 from .sshx import OPERATOR
 from .ui import Report, StatusLine, YoError
@@ -117,16 +118,23 @@ def network_ready_line(active_state: str) -> StatusLine:
 
 
 def proxy_line(unit: str, active_state: str) -> StatusLine:
-    """Nothing starts a proxy socket at boot: `yo` does, once the forward it
-    proxies exists, so a box rebooted since its last `yo` command has them
-    inactive."""
-    if active_state == "inactive":
-        return StatusLine(
-            "proxy: %s is inactive — start it with: %s" % (unit, state.yo_cmd("up")),
-            True,
-        )
+    """A proxy socket in any state but inactive, as the guest's block said."""
     return StatusLine(
-        "proxy: %s is %s" % (unit, active_state), active_state != "active"
+        "proxy: %s.socket is %s" % (unit, active_state), active_state != "active"
+    )
+
+
+def inactive_proxy_line(
+    unit: str, path_load: subprocess.CompletedProcess
+) -> StatusLine:
+    """The box starts a proxy socket by itself once the forward it proxies
+    exists, through the path unit of the same name, so one that stays
+    inactive has no forward, or is on a box built before the path unit.
+    `path_load` is what forwards.path_unit_load said of that path unit."""
+    return StatusLine(
+        "proxy: %s.socket is inactive — %s"
+        % (unit, forwards.down_proxy_remedy(unit, path_load)),
+        True,
     )
 
 
@@ -186,13 +194,27 @@ def network_line(
     )
 
 
-def guest_lines(status: GuestStatus) -> List[StatusLine]:
+def inactive_proxies(status: GuestStatus) -> List[str]:
+    """The proxies whose socket the guest's block says is inactive."""
+    return [
+        unit
+        for unit in PROXY_UNITS
+        if guest_field(status.text, unit + ".socket") == "inactive"
+    ]
+
+
+def guest_lines(
+    status: GuestStatus, path_loads: Mapping[str, subprocess.CompletedProcess]
+) -> List[StatusLine]:
     """Every line made from the guest's block, then one warning per key it
-    lacked or answered badly."""
+    lacked or answered badly. `path_loads` holds forwards.path_unit_load of
+    each inactive proxy (inactive_proxies), and of no other."""
     lines: List[StatusLine] = []
-    for unit in PROXY_SOCKET_UNITS:
-        active_state = status.value(unit)
-        if active_state:
+    for unit in PROXY_UNITS:
+        active_state = status.value(unit + ".socket")
+        if active_state == "inactive":
+            lines.append(inactive_proxy_line(unit, path_loads[unit]))
+        elif active_state:
             lines.append(proxy_line(unit, active_state))
     for key, line_of in (
         ("egress", egress_line),
@@ -231,16 +253,24 @@ def guest_lines(status: GuestStatus) -> List[StatusLine]:
 
 
 def forward_line(name: str, forward: forwards.ReverseForward) -> StatusLine:
-    """How a guest forward stands: up, or down with what its probe said and the
-    command that declares it again."""
-    failure = forwards.forward_failure(forward)
-    if failure is None:
-        return StatusLine("%s: guest forward is up" % name)
-    return StatusLine(
-        "%s: guest forward is down (%s) — restore it with: %s"
-        % (name, failure, state.yo_cmd("up")),
-        True,
-    )
+    """How a guest forward stands: up (with a notice when its probe has one), or
+    down with what its probe said and the command that declares it again, or
+    not checked when the probe's login could not reach the box."""
+    try:
+        verdict = forwards.judge_forward(forward)
+    except sshx.Unreachable as lost:
+        return StatusLine(
+            "%s: guest forward not checked — %s" % (name, lost.message), True
+        )
+    if verdict.failure is not None:
+        return StatusLine(
+            "%s: guest forward is down (%s) — restore it with: %s"
+            % (name, verdict.failure, state.yo_cmd("up")),
+            True,
+        )
+    if verdict.notice is not None:
+        return StatusLine("%s: %s" % (name, verdict.notice))
+    return StatusLine("%s: guest forward is up" % name)
 
 
 def status_guest(report: Report) -> None:
@@ -283,7 +313,10 @@ def status_guest(report: Report) -> None:
             report.warn(drift)
 
     report.emit(forward)
-    for line in guest_lines(status):
+    path_loads = {
+        unit: forwards.path_unit_load(unit) for unit in inactive_proxies(status)
+    }
+    for line in guest_lines(status, path_loads):
         report.emit(line)
 
 
@@ -364,8 +397,8 @@ def broker_lines(pid: Optional[int]) -> List[StatusLine]:
 def initrd_disk_line(ask_pending: bool) -> str:
     """The `disk:` line of a box that answers in its initrd."""
     if ask_pending:
-        return "disk: locked — %s is in its initrd, waiting for the passphrase; %s" % (
-            state.box.name,
+        return "disk: locked — %s; %s" % (
+            unlock.waiting_in_initrd(),
             state.yo_cmd("up"),
         )
     return (
@@ -382,7 +415,7 @@ def status_boot_stage(report: Report) -> bool:
     would warn about. Root is asked only under the box lock, so a box in its
     initrd is looked inside only while no other yo acts on it."""
     endpoint = state.driver().ssh_facts()
-    banner = unlock.endpoint_kind(endpoint)
+    banner = unlock.endpoint_kind(endpoint.port)
     if banner.kind is Endpoint.UNKNOWN:
         report.warn("vm: %s" % unlock.unknown_banner_error(banner).message)
         return False
@@ -431,7 +464,7 @@ def cmd_status(args: argparse.Namespace) -> None:
     aws_unchecked: Optional[str] = None if vm_reachable else "VM unreachable"
     if vm_reachable:
         try:
-            if sshx.bootstrapped(mux=False):
+            if sshx.bootstrapped():
                 agent_problem = sshx.broken_agent_login()
                 if agent_problem is not None:
                     report.warn("agent: login fails — %s" % agent_problem)

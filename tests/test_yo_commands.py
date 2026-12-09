@@ -22,6 +22,8 @@ from test_yo import (
     VirtualClock,
     box_lock_held_elsewhere,
     box_lock_is_held,
+    logged,
+    stub_yo,
     df_output,
     guest_words,
     fake_bin,
@@ -512,7 +514,14 @@ class TestMainEnsuresTheSessionBeforeSomeCommands(unittest.TestCase):
     ]
 
     def run_main(self, argv, target, services=None, bootstrapped=True):
+        """`bootstrapped` is the master's verdict, or an error it raises."""
         calls = []
+
+        def master():
+            calls.append("master")
+            if isinstance(bootstrapped, Exception):
+                raise bootstrapped
+            return bootstrapped
 
         def declare():
             calls.append("services")
@@ -521,7 +530,12 @@ class TestMainEnsuresTheSessionBeforeSomeCommands(unittest.TestCase):
 
         with (
             mock.patch.object(yo.proc, "require_tool"),
-            mock.patch.object(yo.sshx, "bootstrapped", return_value=bootstrapped),
+            mock.patch.object(
+                yo.sshconfig,
+                "write_ssh_config",
+                side_effect=lambda: calls.append("config"),
+            ),
+            mock.patch.object(yo.sshx, "operator_master", side_effect=master),
             mock.patch.object(yo.forwards, "vm_services", side_effect=declare),
             mock.patch.object(
                 *target, side_effect=lambda *a, **k: calls.append("command")
@@ -536,7 +550,10 @@ class TestMainEnsuresTheSessionBeforeSomeCommands(unittest.TestCase):
     def test_a_command_that_talks_to_the_guest_declares_the_services_first(self):
         for argv, target in self.SESSION:
             with self.subTest(command=argv[0]):
-                self.assertEqual(self.run_main(argv, target), ["services", "command"])
+                self.assertEqual(
+                    self.run_main(argv, target),
+                    ["config", "master", "services", "command"],
+                )
 
     def test_the_other_commands_open_no_session_in_main(self):
         for argv, target in self.NO_SESSION:
@@ -548,7 +565,7 @@ class TestMainEnsuresTheSessionBeforeSomeCommands(unittest.TestCase):
             with self.subTest(command=argv[0]):
                 with mock.patch.object(yo.ui, "err") as said:
                     calls = self.run_main(argv, target, bootstrapped=False)
-                self.assertEqual(calls, ["command"])
+                self.assertEqual(calls, ["config", "master", "command"])
                 said.assert_not_called()
 
     def test_a_box_that_is_not_up_is_said_so_not_blamed_on_the_forwards(self):
@@ -557,11 +574,19 @@ class TestMainEnsuresTheSessionBeforeSomeCommands(unittest.TestCase):
 
         with mock.patch.object(yo.ui, "err") as said:
             calls = self.run_main(["ssh"], (yo.session, "cmd_ssh"), services=lost)
-        self.assertEqual(calls, ["services", "command"])
+        self.assertEqual(calls, ["config", "master", "services", "command"])
         (warning,), _ = said.call_args
         self.assertIn("yolobox does not take the operator's login", warning)
         self.assertIn("is it up?", warning)
         self.assertNotIn("runs without what is not up", warning)
+
+    def test_a_box_out_of_reach_starts_no_broker_and_still_runs_the_command(self):
+        lost = yo.sshx.Unreachable("cannot reach yolobox — is it up? yo status")
+        with mock.patch.object(yo.ui, "err") as said:
+            calls = self.run_main(["ssh"], (yo.session, "cmd_ssh"), bootstrapped=lost)
+        self.assertEqual(calls, ["config", "master", "command"])
+        (warning,), _ = said.call_args
+        self.assertIn("yolobox does not take the operator's login", warning)
 
     def test_services_that_fail_are_said_and_the_command_still_runs(self):
         # `yo ssh` is the way into a box whose forwards are broken.
@@ -572,7 +597,7 @@ class TestMainEnsuresTheSessionBeforeSomeCommands(unittest.TestCase):
             with self.subTest(command=argv[0]):
                 with mock.patch.object(yo.ui, "err") as said:
                     calls = self.run_main(argv, target, services=broken)
-                self.assertEqual(calls, ["services", "command"])
+                self.assertEqual(calls, ["config", "master", "services", "command"])
                 (warning,), _ = said.call_args
                 self.assertIn("this session runs without what is not up", warning)
                 self.assertIn("ssh -O forward failed (exit 255)", warning)
@@ -689,9 +714,11 @@ class TestBootstrapRebootDecision(FakeHome):
         for module, name in (
             (yo.vm, "vm_up"),
             (yo.vm, "vm_restart"),
+            (yo.sshx, "operator_master"),
             (yo.forwards, "vm_services"),
             (yo.forwards, "ensure_herdr_machine"),
             (yo.guest, "ensure_guest_known_hosts"),
+            (yo.sshconfig, "write_ssh_config"),
         ):
             patcher = mock.patch.object(module, name)
             patcher.start()
@@ -718,7 +745,9 @@ class TestBootstrapRebootDecision(FakeHome):
         self.addCleanup(ssh_run_patcher.stop)
 
         include_patcher = mock.patch.object(
-            yo.sshconfig, "ssh_config_reaches_box", return_value=True
+            yo.sshconfig,
+            "ssh_config_reach",
+            return_value=yo.sshconfig.Reach(hooked=True, legacy=False),
         )
         include_patcher.start()
         self.addCleanup(include_patcher.stop)
@@ -1132,6 +1161,7 @@ class TestBootstrapWarnsBeforeEncryptingInPlace(FakeHome):
         args = yo.build_parser().parse_args(["bootstrap", "--version", "github:x/y/z"])
         with (
             mock.patch.object(yo.vm, "vm_up"),
+            mock.patch.object(yo.sshx, "operator_master"),
             mock.patch.object(yo.forwards, "vm_services"),
             mock.patch.object(yo.forwards, "ensure_herdr_machine"),
             mock.patch.object(yo.guest, "ensure_guest_known_hosts"),
@@ -1933,32 +1963,39 @@ class TestEnsureHerdrMachine(unittest.TestCase):
 
 class TestVmServices(unittest.TestCase):
     """`yo up`, `yo bootstrap` and `yo aws-check` bring the host side whole:
-    everything is declared first (the session, then the broker, whose answer
-    says whether the guest has AWS), then each forward the guest uses is
-    probed, and one error names every one that is down."""
+    past the master the caller declared, the broker is declared first (its
+    answer says whether the guest has AWS), then each forward the guest uses
+    is probed, and one error names every one that is down."""
 
-    def vm_services(self, enabled, down=None):
-        """`down` maps a forward's name to what its probe said."""
+    def vm_services(self, enabled, down=None, path_load="loaded\n"):
+        """`down` maps a forward's name to what its probe said; `path_load` is
+        what the box says of each down forward's path unit."""
         down = down or {}
         order = []
+
+        def path_unit_load(unit):
+            return subprocess.CompletedProcess([], 0, path_load, "")
 
         def probed(forward, mux):
             self.assertTrue(mux, "a session command's logins ride the masters")
             order.append("probe " + forward.name)
-            return down.get(forward.name)
+            return yo.forwards.ForwardVerdict(failure=down.get(forward.name))
 
         with (
             mock.patch.object(
-                yo.forwards,
-                "ensure_session",
-                side_effect=lambda: order.append("session"),
+                yo.sshx,
+                "operator_master",
+                side_effect=AssertionError("the caller declared the master"),
             ),
             mock.patch.object(
                 yo.aws,
                 "ensure_aws_broker",
                 side_effect=lambda: order.append("broker") or enabled,
             ),
-            mock.patch.object(yo.forwards, "forward_failure", side_effect=probed),
+            mock.patch.object(yo.forwards, "judge_forward", side_effect=probed),
+            mock.patch.object(
+                yo.forwards, "path_unit_load", side_effect=path_unit_load
+            ),
         ):
             try:
                 return yo.vm_services(), order
@@ -1968,14 +2005,12 @@ class TestVmServices(unittest.TestCase):
     def test_everything_is_declared_before_any_forward_is_probed(self):
         enabled, order = self.vm_services(True)
         self.assertIs(enabled, True)
-        self.assertEqual(
-            order, ["session", "broker", "probe 1password", "probe aws-broker"]
-        )
+        self.assertEqual(order, ["broker", "probe 1password", "probe aws-broker"])
 
     def test_a_guest_without_aws_probes_no_aws_forward(self):
         enabled, order = self.vm_services(False)
         self.assertIs(enabled, False)
-        self.assertEqual(order, ["session", "broker", "probe 1password"])
+        self.assertEqual(order, ["broker", "probe 1password"])
 
     def test_a_down_1password_forward_still_gets_the_broker_started(self):
         raised, order = self.vm_services(True, {"1password": "its probe exited 2"})
@@ -2006,125 +2041,556 @@ class TestVmServices(unittest.TestCase):
             "the aws-broker guest forward is down (its probe exited 7)", raised.message
         )
         self.assertTrue(raised.message.endswith("restore with: yo up"), raised.message)
+        self.assertEqual(raised.message.count("yo up"), 1, raised.message)
+
+    def test_a_down_forward_on_a_box_without_its_path_unit_names_the_recreate(self):
+        # A box built before the path units: no `yo up` starts its sockets.
+        raised, _ = self.vm_services(
+            False, {"1password": "its probe exited 2"}, path_load="not-found\n"
+        )
+        self.assertIsInstance(raised, yo.YoError)
+        self.assertIn("the box has no yolobox-op-agent.path", raised.message)
+        self.assertTrue(raised.message.endswith(yo.state.recreate_chain()))
+        self.assertNotIn("yo up", raised.message)
 
     def test_a_disabled_aws_is_never_probed_even_when_its_forward_would_fail(self):
         enabled, order = self.vm_services(False, {"aws-broker": "its probe exited 7"})
         self.assertIs(enabled, False)
         self.assertNotIn("probe aws-broker", order)
 
-    def test_a_box_out_of_reach_starts_no_broker(self):
-        with (
-            mock.patch.object(
-                yo.forwards,
-                "ensure_session",
-                side_effect=yo.sshx.unreachable(yo.OPERATOR),
-            ),
-            mock.patch.object(yo.aws, "ensure_aws_broker") as broker,
-        ):
-            with self.assertRaises(yo.Unreachable):
-                yo.vm_services()
-        broker.assert_not_called()
+
+class FakeOperatorSsh:
+    """ssh to the box as the operator's master answers it, at proc.run: `-O
+    check` finds a master once a mux session opened one, `-O forward` is
+    accepted by a live master, and a session says what the box's stamp and
+    the guest's commands do. `forwards` holds the `-O forward` argv a live
+    master took, and is emptied when the master dies."""
+
+    CLOSED = "ssh: connect to host 127.0.0.1 port 60022: Connection refused\r\n"
+
+    def __init__(self, test, *, bootstrapped=True):
+        self.calls = []
+        self.forwards = []
+        self.master_up = False
+        self.bootstrapped = bootstrapped
+        self.reachable = True
+        self.refuse_forwards = False
+        # The guest sockets whose forward a live master refuses.
+        self.refused_guest_socks = ()
+        # The `timeout` each call was given, in the order of `calls`.
+        self.timeouts = []
+        # A master whose box is paused: a call through it answers nothing,
+        # so only a call given a timeout ends, as proc.run ends it.
+        self.hung = False
+        # What a command that reached the guest ends with: (code, stderr).
+        self.session = (0, "")
+        # A word that fails a guest command holding it, whatever `session` says.
+        self.fails_on = None
+        # `ssh -G` only reads a config file, which a real ssh does.
+        self.real_run = yo.proc.run
+        patcher = mock.patch.object(yo.proc, "run", self.run)
+        patcher.start()
+        test.addCleanup(patcher.stop)
+
+    def die(self):
+        """The master ends: its socket goes, and the forwards with it."""
+        self.master_up = False
+        self.forwards.clear()
+
+    def socket(self):
+        return yo.state.operator_control_path()
+
+    def run(self, argv, **kwargs):
+        argv = list(argv)
+        assert argv[0] == "ssh", argv
+        if "-G" in argv:
+            return self.real_run(argv, **kwargs)
+        self.calls.append(argv)
+        self.timeouts.append(kwargs.get("timeout"))
+        if self.hung and self.master_up:
+            if kwargs.get("timeout") is None:
+                raise AssertionError("waits forever on a hung master: %s" % argv)
+            raise yo.RunTimeout("%s did not finish" % shlex.join(argv))
+        if "-O" in argv:
+            result = self.control(argv)
+        else:
+            result = self.login(argv)
+        if kwargs.get("check"):
+            yo.proc.checked(result, shlex.join(argv))
+        return result
+
+    def control(self, argv):
+        action = argv[argv.index("-O") + 1]
+        if action == "check":
+            if not self.master_up:
+                if os.path.exists(self.socket()):
+                    os.unlink(self.socket())
+                said = "Control socket connect(%s): No such file or directory\r\n"
+                return subprocess.CompletedProcess(
+                    argv, yo.SSH_UNREACHABLE, "", said % self.socket()
+                )
+            if not os.path.exists(self.socket()):
+                os.makedirs(os.path.dirname(self.socket()), exist_ok=True)
+                open(self.socket(), "w").close()
+            return subprocess.CompletedProcess(
+                argv, 0, "", "Master running (pid=4242)\r\n"
+            )
+        assert action == "forward", argv
+        spec = argv[argv.index("-R") + 1]
+        refused = spec.split(":", 1)[0] in self.refused_guest_socks
+        if not self.master_up or self.refuse_forwards or refused:
+            return subprocess.CompletedProcess(
+                argv, yo.SSH_UNREACHABLE, "", "mux_client_forward: forwarding failed\n"
+            )
+        # A master answers a forward it already carries with success, and
+        # carries it once.
+        if spec not in self.specs():
+            self.forwards.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def login(self, argv):
+        if not self.reachable:
+            return subprocess.CompletedProcess(
+                argv, yo.SSH_UNREACHABLE, "", self.CLOSED
+            )
+        if "ControlPath=none" not in argv:
+            self.master_up = True
+        words = guest_words(argv[-1])
+        code, stderr = self.session
+        if self.fails_on in words:
+            code, stderr = 1, "error: lizard"
+        stdout = ""
+        if code == 0 and words == yo.sshx.STAMP_PROBE:
+            stdout = (yo.sshx.PRESENT if self.bootstrapped else yo.sshx.ABSENT) + "\n"
+        stdout, stderr = ssh_ends(words, ssh_log_of(argv), code, stdout, stderr)
+        return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    def logins(self):
+        """The argv of every session that reached the guest, in order."""
+        return [argv for argv in self.calls if "-O" not in argv]
+
+    def specs(self):
+        """The `-R` spec of each forward the master carries."""
+        return [argv[argv.index("-R") + 1] for argv in self.forwards]
+
+    def asked_specs(self):
+        """The `-R` spec of every forward asked for, carried already or not."""
+        return [
+            argv[argv.index("-R") + 1]
+            for argv in self.calls
+            if "-O" in argv and "forward" in argv
+        ]
 
 
-class TestEnsureSession(FakeHome):
-    """`yo ssh`, `yo enter`, `yo cp`, `yo code` and `yo zed` run this first:
-    one mux session opens the operator's master if none answers, the two
-    reverse forwards are asked for through it, always, and the guest's proxy
-    sockets start once the forwards exist. Nothing is probed."""
+def wanted_specs():
+    """The two reverse forwards the operator's master carries, as ssh is told them."""
+    return [
+        "%s:%s" % (yo.OP_GUEST_SOCK, yo.LIMA.op_sock()),
+        "%s:%s" % (yo.AWS_BROKER_GUEST_SOCK, yo.state.aws_broker_sock()),
+    ]
 
-    def ensure(self, session=(0, "", ""), start=(0, "", "")):
-        calls = self.calls = []
 
-        def fake_run(argv, **kwargs):
-            argv = list(argv)
-            calls.append(argv)
-            if "-O" in argv:
-                return mock.Mock(returncode=0, stdout="", stderr="")
-            words = guest_words(argv[-1])
-            if words[:3] == ["sudo", "systemctl", "start"]:
-                code, stdout, stderr = start
-            else:
-                code, stdout, stderr = session
-            return mock.Mock(returncode=code, stdout=stdout, stderr=stderr)
+class TestOperatorMaster(FakeHome):
+    """Whatever opens the operator's ssh master leaves it carrying both reverse
+    forwards: it is opened by a login that names the box's state, and they are
+    asked for through it, every time, whoever opened the master."""
 
-        with mock.patch.object(yo.proc, "run", side_effect=fake_run):
-            yo.forwards.ensure_session()
-        return calls
+    def setUp(self):
+        super().setUp()
+        self.ssh = FakeOperatorSsh(self)
 
-    def test_both_forwards_are_asked_for_whatever_master_answers(self):
-        # A master opened by git or an editor carries no forward, so no
-        # `-O check` decides anything: the forwards are declared every time.
-        calls = self.ensure()
-        actions = [argv[argv.index("-O") + 1] for argv in calls if "-O" in argv]
-        self.assertEqual(actions, ["forward", "forward"])
-        (opener,) = [argv for argv in calls if guest_words(argv[-1]) == ["true"]]
+    def test_both_forwards_are_asked_for_after_the_login_that_opens_the_master(self):
+        yo.sshx.operator_master()
+        self.assertEqual(self.ssh.specs(), wanted_specs())
+        (opener,) = self.ssh.logins()
         self.assertNotIn("ControlPath=none", opener)
-        forwards = [argv for argv in calls if "-O" in argv]
-        self.assertEqual(
-            [argv[argv.index("-R") + 1] for argv in forwards],
-            [
-                "%s:%s" % (yo.OP_GUEST_SOCK, yo.LIMA.op_sock()),
-                "%s:%s" % (yo.AWS_BROKER_GUEST_SOCK, yo.state.aws_broker_sock()),
-            ],
+        self.assertLess(
+            self.ssh.calls.index(opener), self.ssh.calls.index(self.ssh.forwards[0])
         )
-        self.assertLess(calls.index(opener), calls.index(forwards[0]))
 
-    def test_the_proxy_sockets_start_as_root_once_after_both_forwards(self):
-        calls = self.ensure()
-        words = ["forward" if "-O" in argv else guest_words(argv[-1]) for argv in calls]
-        starts = [w for w in words if w[:3] == ["sudo", "systemctl", "start"]]
-        self.assertEqual(
-            starts, [["sudo", "systemctl", "start", *yo.config.PROXY_SOCKET_UNITS]]
-        )
-        started = words.index(starts[0])
-        self.assertEqual(words[started - 2 : started], ["forward", "forward"])
-        self.assertEqual(started, len(words) - 1)
+    def test_a_master_that_carries_them_is_asked_for_them_again(self):
+        # ssh answers a forward its master already carries with success, so
+        # yo never has to know which master carries what.
+        yo.sshx.operator_master()
+        self.ssh.calls.clear()
+        yo.sshx.operator_master()
+        self.assertEqual(self.ssh.asked_specs(), wanted_specs())
+        self.assertEqual(self.ssh.specs(), wanted_specs())
 
-    def test_nothing_is_probed_even_when_no_forward_would_answer(self):
-        calls = self.ensure()
-        self.assertEqual(
-            [argv for argv in calls if "ssh-add" in argv[-1] or "curl" in argv[-1]], []
-        )
+    def test_a_master_somebody_else_opened_gets_the_forwards(self):
+        # A bare ssh, git or an editor opened it: it answers, and carries none.
+        self.ssh.master_up = True
+        yo.sshx.operator_master()
+        self.assertEqual(self.ssh.specs(), wanted_specs())
+
+    def test_a_new_master_after_the_old_one_died_gets_them_again(self):
+        yo.sshx.operator_master()
+        self.ssh.die()
+        yo.sshx.operator_master()
+        self.assertEqual(self.ssh.specs(), wanted_specs())
+
+    def test_a_box_not_bootstrapped_yet_gets_the_master_alone(self):
+        # The directory the forwards bind in is the build's: asking for them on
+        # the seed image fails, and there is nothing there to serve.
+        self.ssh.bootstrapped = False
+        yo.sshx.operator_master()
+        self.assertTrue(self.ssh.master_up)
+        self.assertEqual(self.ssh.forwards, [])
+
+    def test_the_stamp_is_read_over_the_masters_own_login_not_a_second_one(self):
+        yo.sshx.operator_master()
+        (opener,) = self.ssh.logins()
+        self.assertEqual(guest_words(opener[-1]), yo.sshx.STAMP_PROBE)
 
     def test_no_login_but_the_masters_is_made(self):
         # On libvirt every fresh login is a 1Password signature.
-        calls = self.ensure()
-        self.assertEqual([argv for argv in calls if "ControlPath=none" in argv], [])
+        yo.sshx.operator_master()
+        self.assertEqual(
+            [argv for argv in self.ssh.calls if "ControlPath=none" in argv], []
+        )
 
     def test_a_box_out_of_reach_is_unreachable_and_nothing_is_forwarded(self):
+        self.ssh.reachable = False
         with self.assertRaisesRegex(yo.Unreachable, "is it up\\? yo status"):
-            self.ensure(session=(255, "", LOST_SSH_STDERR))
+            yo.sshx.operator_master()
+        self.assertEqual(self.ssh.forwards, [])
 
-    def test_an_opening_session_that_fails_on_the_box_is_an_error_with_its_words(
-        self,
-    ):
+    def test_a_login_that_fails_on_the_box_is_an_error_with_its_words(self):
+        self.ssh.session = (1, "zsh: lizard")
         with self.assertRaises(yo.YoError) as caught:
-            self.ensure(session=(1, "", "zsh: lizard"))
+            yo.sshx.operator_master()
         self.assertIn("zsh: lizard", caught.exception.message)
         self.assertNotIsInstance(caught.exception, yo.Unreachable)
 
-    def test_a_forward_the_master_refuses_is_an_error_and_nothing_starts(
-        self,
-    ):
-        calls = []
+    def test_a_forward_the_master_refuses_is_an_error_and_is_asked_for_again(self):
+        self.ssh.refuse_forwards = True
+        with self.assertRaisesRegex(yo.YoError, "forwarding failed"):
+            yo.sshx.operator_master()
+        self.ssh.refuse_forwards = False
+        yo.sshx.operator_master()
+        self.assertEqual(self.ssh.specs(), wanted_specs())
 
-        def refuse(argv, **kwargs):
-            calls.append(list(argv))
-            if "-O" in argv:
-                raise yo.YoError("ssh -O forward failed (exit 255)")
-            return mock.Mock(returncode=0, stdout="", stderr="")
+    def test_a_bounded_master_dials_briefly_and_each_call_gets_the_time_left(self):
+        yo.sshx.operator_master(within=30)
+        (opener,) = self.ssh.logins()
+        self.assertIn("ConnectTimeout=%d" % yo.SSH_CONNECT_TIMEOUT_SECONDS, opener)
+        self.assertEqual(len(self.ssh.timeouts), 3)
+        for timeout in self.ssh.timeouts:
+            self.assertTrue(0 < timeout <= 30, self.ssh.timeouts)
 
-        with mock.patch.object(yo.proc, "run", side_effect=refuse):
-            with self.assertRaisesRegex(yo.YoError, "forward failed"):
-                yo.forwards.ensure_session()
+    def test_an_unbounded_master_leaves_dialling_and_waiting_to_the_ssh_config(self):
+        yo.sshx.operator_master()
+        (opener,) = self.ssh.logins()
+        self.assertEqual([a for a in opener if a.startswith("ConnectTimeout")], [])
+        self.assertEqual(self.ssh.timeouts, [None, None, None])
+
+    def test_it_says_whether_the_box_is_bootstrapped(self):
+        self.assertIs(yo.sshx.operator_master(), True)
+        self.ssh.bootstrapped = False
+        self.assertIs(yo.sshx.operator_master(), False)
+
+    def test_a_refused_forward_is_named_and_does_not_keep_the_other_away(self):
+        self.ssh.refused_guest_socks = (yo.AWS_BROKER_GUEST_SOCK,)
+        with self.assertRaises(yo.YoError) as caught:
+            yo.sshx.operator_master()
+        self.assertTrue(
+            caught.exception.message.startswith("the AWS broker forward: "),
+            caught.exception.message,
+        )
+        self.assertIn("forwarding failed", caught.exception.message)
+        self.assertNotIn("1Password", caught.exception.message)
+        self.assertEqual(self.ssh.specs(), wanted_specs()[:1])
+
+    def test_a_session_of_the_agent_or_one_off_the_master_declares_nothing(self):
+        yo.sshx.ssh_run(yo.AGENT, ["true"], mux=True)
+        yo.sshx.ssh_run(yo.OPERATOR, ["true"])
+        self.assertEqual(self.ssh.forwards, [])
+        self.assertEqual([a for a in self.ssh.calls if "-O" in a], [])
+
+
+class TestEveryCommandThatOpensTheOperatorMasterDeclaresTheForwards(FakeHome):
+    """The master is opened by whichever command logs in first, so each does
+    what `yo up` did: gc, bootstrap, ssh and up here, and port beside the
+    libvirt driver's fakes (TestEnsureSession)."""
+
+    def setUp(self):
+        super().setUp()
+        self.ssh = FakeOperatorSsh(self)
+        for patcher in (
+            mock.patch.object(yo.LIMA, "require_tool"),
+            mock.patch.object(yo.aws, "ensure_aws_broker", return_value=False),
+            mock.patch.object(yo.sshx, "require_agent_account"),
+            mock.patch.object(yo.sshx, "broken_agent_login", return_value=None),
+            mock.patch.object(yo.ui, "out"),
+            mock.patch.object(yo.ui, "err"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def gc(self):
+        yo.cmd_gc(yo.build_parser().parse_args(["gc"]))
+
+    def bootstrap(self):
+        # Aborted by the rebuild, the first login of the operator over the master.
+        self.ssh.fails_on = "nixos-rebuild"
+        pinned = yo.release.LockedSource("0" * 40, "sha256-" + "A" * 43 + "=")
+        with (
+            mock.patch.object(yo.release, "locked_rev", return_value=pinned),
+            mock.patch.object(yo.vm, "vm_up"),
+            mock.patch.object(yo.vm, "luks_device_fstype", return_value="crypto_LUKS"),
+            self.assertRaises(yo.YoError),
+        ):
+            yo.cmd_bootstrap(
+                yo.build_parser().parse_args(["bootstrap", "--version", "main"])
+            )
+        self.ssh.fails_on = None
+
+    def ssh_command(self):
+        os.makedirs(yo.instance_dir(), exist_ok=True)
+        yo.sshconfig.write_ssh_config()
+        with mock.patch.object(yo.proc, "exec_process"):
+            yo.main(["ssh"])
+
+    def up(self):
+        with (
+            mock.patch.object(yo.vm, "power_up"),
+            mock.patch.object(yo.sshconfig, "write_ssh_config"),
+            mock.patch.object(yo.guest, "ensure_guest_known_hosts"),
+        ):
+            locked(yo, yo.vm_up)
+
+    def test_each_command_asks_the_master_for_the_1password_agent_socket(self):
+        for command in (self.gc, self.bootstrap, self.ssh_command, self.up):
+            with self.subTest(command=command.__name__):
+                self.ssh.die()
+                self.ssh.calls.clear()
+                command()
+                self.assertEqual(self.ssh.specs(), wanted_specs())
+                (first, *_) = self.ssh.forwards
+                self.assertEqual(first[first.index("-O") :][:2], ["-O", "forward"])
+                self.assertEqual(
+                    first[first.index("-R") + 1],
+                    "/run/yolobox-op/agent.sock:%s" % yo.LIMA.op_sock(),
+                )
+                (login, *_) = self.ssh.logins()
+                self.assertLess(
+                    self.ssh.calls.index(login), self.ssh.calls.index(first)
+                )
+
+
+# What ssh prints for a host key that is not the pinned one, as the initrd's
+# per-boot key is.
+CHANGED_HOST_KEY_BANNER = """\
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @
+@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@
+IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!
+Offending key in /home/op/.ssh/known_hosts:3
+Host key verification failed.
+"""
+
+
+@needs_tool("ssh")
+class TestEnsureForwardsCommand(FakeHome):
+    """`yo _ensure-forwards BOX`, which the ssh config runs before an ssh to the
+    box: the forwards on a live master, one line when it cannot set them up,
+    bounded in time, and nothing at all while another yo acts on the box."""
+
+    def setUp(self):
+        super().setUp()
+        self.ssh = FakeOperatorSsh(self)
+        self.err = io.StringIO()
+        for patcher in (
+            mock.patch.object(yo.LIMA, "require_tool"),
+            contextlib.redirect_stderr(self.err),
+        ):
+            patcher.__enter__()
+            self.addCleanup(patcher.__exit__, None, None, None)
+        # `yo up` wrote them; the files are TestSshConfigFilesBeforeTheFirstSsh's.
+        os.makedirs(yo.instance_dir())
+        yo.sshconfig.write_ssh_config()
+        # The sshd on the box's port, as its banner says; a stage 2 unless a
+        # test says otherwise, so no real listener on the port is read.
+        self.banner = "SSH-2.0-OpenSSH_10.6 " + yo.STAGE2_SSH_BANNER_MARK
+        patcher = mock.patch.object(
+            yo.unlock, "ssh_banner", side_effect=lambda port: self.banner
+        )
+        self.banner_read = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def ensure(self):
+        return yo.entry([yo.ENSURE_FORWARDS_COMMAND, yo.DEFAULT_INSTANCE])
+
+    def test_a_box_out_of_reach_is_judged_with_ssh_alone(self):
+        # The hook runs from a client whose PATH may hold neither limactl nor
+        # virsh: a machine whose port only the driver's tool knows is still
+        # read off the port yo wrote into its ssh config.
+        driver = yo.box.driver
+        self.addCleanup(yo.set_box, driver, yo.DEFAULT_INSTANCE)
+        yo.set_box(driver, "other")
+        os.makedirs(yo.instance_dir())
+        facts = yo.SshFacts(61234, "op", "/k", "none")
+        with mock.patch.object(driver, "ssh_facts", return_value=facts):
+            yo.sshconfig.write_ssh_config()
+        bin_dir = tempfile.mkdtemp(dir=self.home)
+        os.symlink(shutil.which("ssh"), os.path.join(bin_dir, "ssh"))
+        ssh = self.ssh
+
+        def run(argv, **kwargs):
+            if argv[0] == "ssh":
+                return ssh.run(argv, **kwargs)
+            return ssh.real_run(argv, **kwargs)
+
+        self.banner = INITRD_BANNER
+        self.ssh.session = (yo.SSH_UNREACHABLE, CHANGED_HOST_KEY_BANNER)
+        with (
+            mock.patch.dict(os.environ, {"PATH": bin_dir}),
+            mock.patch.object(yo.proc, "run", run),
+        ):
+            self.assertEqual(yo.entry([yo.ENSURE_FORWARDS_COMMAND, "other"]), 1)
         self.assertEqual(
-            [guest_words(argv[-1]) for argv in calls if "-O" not in argv], [["true"]]
+            self.err.getvalue().splitlines(),
+            [
+                "yo: forwards not set up: other is in its initrd, waiting for the "
+                "passphrase; unlock it with: yo -m other up"
+            ],
+        )
+        self.banner_read.assert_called_once_with(61234)
+
+    def test_a_box_that_does_not_answer_is_one_error_line_and_a_failure(self):
+        self.ssh.reachable = False
+        self.assertEqual(self.ensure(), 1)
+        (line,) = self.err.getvalue().splitlines()
+        self.assertTrue(line.startswith("yo: forwards not set up: cannot reach "), line)
+        self.assertIn("Connection refused", line)
+
+    def test_a_box_in_its_initrd_says_so_in_one_short_line(self):
+        self.banner = INITRD_BANNER
+        self.ssh.session = (yo.SSH_UNREACHABLE, CHANGED_HOST_KEY_BANNER)
+        self.assertEqual(self.ensure(), 1)
+        self.assertEqual(
+            self.err.getvalue().splitlines(),
+            [
+                "yo: forwards not set up: %s is in its initrd, waiting for the "
+                "passphrase; unlock it with: %s"
+                % (yo.DEFAULT_INSTANCE, yo.state.yo_cmd("up"))
+            ],
         )
 
-    def test_a_proxy_socket_that_will_not_start_is_an_error_with_its_words(self):
-        with self.assertRaises(yo.YoError) as caught:
-            self.ensure(start=(1, "", "Unit lizard.socket not found."))
-        self.assertIn("Unit lizard.socket not found.", caught.exception.message)
+    def test_a_box_out_of_reach_shows_the_last_line_of_ssh_not_its_banner(self):
+        self.ssh.session = (yo.SSH_UNREACHABLE, CHANGED_HOST_KEY_BANNER)
+        self.assertEqual(self.ensure(), 1)
+        (line,) = self.err.getvalue().splitlines()
+        self.assertTrue(line.startswith("yo: forwards not set up: cannot reach "), line)
+        self.assertTrue(
+            line.endswith("(ssh said: Host key verification failed.)"), line
+        )
+        self.assertNotIn("IDENTIFICATION", line)
+
+    def test_the_login_of_a_box_that_does_not_answer_gives_up_quickly(self):
+        self.ssh.reachable = False
+        self.ensure()
+        (opener,) = self.ssh.logins()
+        self.assertIn("ConnectTimeout=%d" % yo.SSH_CONNECT_TIMEOUT_SECONDS, opener)
+
+    def test_a_live_master_gets_the_forwards_declared_again(self):
+        self.assertEqual(self.ensure(), 0)
+        self.ssh.calls.clear()
+        self.assertEqual(self.ensure(), 0)
+        self.assertEqual(self.ssh.asked_specs(), wanted_specs())
+        self.assertEqual(self.err.getvalue(), "")
+
+    def test_a_forward_that_cannot_be_set_up_is_named_in_one_line(self):
+        self.ssh.refused_guest_socks = (yo.OP_GUEST_SOCK,)
+        self.assertEqual(self.ensure(), 1)
+        (line,) = self.err.getvalue().splitlines()
+        self.assertTrue(
+            line.startswith("yo: forwards not set up: the 1Password forward: "), line
+        )
+        self.assertIn("forwarding failed", line)
+        self.assertNotIn("AWS broker", line)
+
+    def test_a_master_that_hangs_ends_within_the_bound_in_one_line(self):
+        # A paused box: its master answers nothing until its keepalive gives up.
+        self.ssh.master_up = True
+        self.ssh.hung = True
+        self.assertEqual(self.ensure(), 1)
+        (line,) = self.err.getvalue().splitlines()
+        self.assertEqual(
+            line,
+            "yo: forwards not set up: %s did not answer within %d s"
+            % (yo.DEFAULT_INSTANCE, yo.forwards.ENSURE_FORWARDS_SECONDS),
+        )
+        for timeout in self.ssh.timeouts:
+            self.assertTrue(
+                0 < timeout <= yo.forwards.ENSURE_FORWARDS_SECONDS, self.ssh.timeouts
+            )
+
+    def test_another_yo_acting_on_the_box_makes_it_return_at_once_and_quietly(self):
+        # Panes reconnecting together open one master between them, and none
+        # is opened while `yo destroy` holds the lock.
+        self.ssh.die()
+        with box_lock_held_elsewhere():
+            self.assertEqual(self.ensure(), 0)
+        self.assertEqual(self.ssh.calls, [])
+        self.assertEqual(self.err.getvalue(), "")
+        self.assertFalse(box_lock_is_held())
+
+    def test_a_box_name_that_is_no_machine_is_a_usage_error(self):
+        with self.assertRaises(SystemExit) as refused:
+            yo.entry([yo.ENSURE_FORWARDS_COMMAND, "lima-x"])
+        self.assertEqual(refused.exception.code, 2)
+        self.assertEqual(self.ssh.calls, [])
+
+    def test_the_command_is_nowhere_in_the_help(self):
+        self.assertNotIn(yo.ENSURE_FORWARDS_COMMAND, yo.build_parser().format_help())
+
+    def test_it_asks_for_no_driver_tool_on_either_host(self):
+        # It runs before every ssh to the box, from a client whose PATH may lack
+        # limactl, and libvirt's host check would run virsh and systemctl.
+        self.addCleanup(yo.set_box, yo.LIMA, yo.DEFAULT_INSTANCE)
+        for platform in ("darwin", "linux"):
+            with (
+                self.subTest(platform=platform),
+                mock.patch.object(yo.config, "HOST_PLATFORM", platform),
+                mock.patch.object(
+                    yo.cli.driver_for(platform),
+                    "require_tool",
+                    side_effect=AssertionError("the driver's tool was checked"),
+                ),
+            ):
+                self.ssh.calls.clear()
+                self.assertEqual(self.ensure(), 0, self.err.getvalue())
+                self.assertEqual({argv[0] for argv in self.ssh.calls}, {"ssh"})
+
+    def test_a_hand_deleted_config_of_yos_is_written_again_before_its_ssh(self):
+        os.unlink(yo.state.ssh_cfg())
+        running = yo.VmStatus(yo.VmState.RUNNING, "Running")
+        with mock.patch.object(yo.LIMA, "vm_status", return_value=running):
+            self.assertEqual(self.ensure(), 0, self.err.getvalue())
+        self.assertTrue(os.path.exists(yo.state.ssh_cfg()))
+
+    @needs_tool("ssh")
+    def test_a_bare_ssh_after_the_master_died_has_yo_declare_the_forwards(self):
+        # The incident: the master died while the box ran, and herdr's
+        # pane reconnects with a bare `ssh <alias>` through ~/.ssh/config.
+        log = stub_yo(self)
+        yo.sshconfig.write_ssh_config()
+        self.ssh.die()
+        argv = ["-F", yo.user_ssh_cfg(), "-G", yo.box.herdr_alias]
+        subprocess.run(["ssh"] + argv, capture_output=True, check=True)
+        (hook,) = logged(log)
+        self.assertEqual(yo.entry(shlex.split(hook)), 0)
+        (first, *_) = self.ssh.forwards
+        self.assertEqual(first[first.index("-O") :][:3], ["-O", "forward", "-R"])
+        self.assertEqual(
+            first[first.index("-R") + 1],
+            "/run/yolobox-op/agent.sock:%s" % yo.LIMA.op_sock(),
+        )
+        # yo's own ssh reads the file without the hook.
+        argv[1] = yo.ssh_cfg()
+        subprocess.run(["ssh"] + argv, capture_output=True, check=True)
+        self.assertEqual(logged(log), [hook])
 
 
 class TestRequireForwards(FakeHome):
@@ -2145,11 +2611,48 @@ class TestRequireForwards(FakeHome):
         self.assertIn("exited 2", caught.exception.message)
         self.assertIn("agent failed", caught.exception.message)
 
-    def test_an_agent_with_no_identities_is_a_working_forward(self):
-        self.require(
-            yo.forwards.one_password_forward(),
-            (1, "The agent has no identities.\n", ""),
-        )
+    def test_an_agent_with_no_identities_is_a_working_forward_that_says_to_unlock(self):
+        with mock.patch.object(yo.ui, "err") as said:
+            self.require(
+                yo.forwards.one_password_forward(),
+                (1, "The agent has no identities.\n", ""),
+            )
+        said.assert_called_once_with("yo: 1Password lists no key — unlock 1Password")
+
+    def test_a_forward_that_serves_keys_says_nothing(self):
+        with mock.patch.object(yo.ui, "err") as said:
+            self.require(
+                yo.forwards.one_password_forward(),
+                (0, "256 SHA256:x key (ED25519)\n", ""),
+            )
+        said.assert_not_called()
+
+    def test_words_yo_does_not_know_are_a_down_forward_that_shows_them(self):
+        with self.assertRaises(yo.YoError) as caught:
+            self.require(yo.forwards.one_password_forward(), (1, "", "lizard\n"))
+        self.assertIn("the 1password guest forward is down", caught.exception.message)
+        self.assertIn("lizard", caught.exception.message)
+
+    def test_a_notice_is_still_said_when_another_forward_is_down(self):
+        def fake_run(argv, **kwargs):
+            if "curl" in argv[-1]:
+                return mock.Mock(returncode=7, stdout="", stderr="")
+            return mock.Mock(
+                returncode=1, stdout="The agent has no identities.\n", stderr=""
+            )
+
+        with (
+            mock.patch.object(yo.proc, "run", side_effect=fake_run),
+            mock.patch.object(yo.ui, "err") as said,
+        ):
+            with self.assertRaisesRegex(yo.YoError, "aws-broker.*exited 7"):
+                yo.forwards.require_forwards(
+                    [
+                        yo.forwards.one_password_forward(),
+                        yo.forwards.aws_broker_forward(),
+                    ]
+                )
+        said.assert_called_once_with("yo: 1Password lists no key — unlock 1Password")
 
     def test_a_broker_probe_that_exits_nonzero_is_a_forward_that_is_down(self):
         with self.assertRaisesRegex(yo.YoError, "aws-broker.*exited 7"):
@@ -2191,6 +2694,11 @@ class TestCmdAwsCheck(unittest.TestCase):
                 side_effect=lambda: calls.append("agent"),
             ),
             mock.patch.object(
+                yo.sshx,
+                "operator_master",
+                side_effect=lambda: calls.append("master") or True,
+            ),
+            mock.patch.object(
                 yo.forwards,
                 "vm_services",
                 side_effect=lambda: calls.append("services") or services(),
@@ -2207,7 +2715,7 @@ class TestCmdAwsCheck(unittest.TestCase):
         return calls
 
     def test_the_agent_then_the_services_then_the_guest_check(self):
-        self.assertEqual(self.aws_check(), ["agent", "services", "guest"])
+        self.assertEqual(self.aws_check(), ["agent", "master", "services", "guest"])
 
     def test_services_that_started_no_broker_say_aws_is_disabled(self):
         with self.assertRaisesRegex(yo.YoError, "AWS is disabled on this host"):
@@ -2272,7 +2780,10 @@ class StatusRunner:
         keepalive_pid=777,
         listing_failure=None,
         disk_image=None,
+        argv=None,
     ):
+        """`argv`, when given, is run through yo.main, as the launcher runs it,
+        on a Lima box that is up; otherwise cmd_status runs alone."""
         outs = []
         if guest is None:
             guest = guest_block()
@@ -2339,7 +2850,15 @@ class StatusRunner:
             mock.patch.object(yo.guest, "guest_helper", helper),
         ):
             try:
-                yo.cmd_status(yo.build_parser().parse_args(["status"]))
+                if argv is None:
+                    yo.cmd_status(yo.build_parser().parse_args(["status"]))
+                else:
+                    up = yo.VmStatus(yo.VmState.RUNNING, "Running")
+                    with (
+                        mock.patch.object(yo.LIMA, "require_tool"),
+                        mock.patch.object(yo.LIMA, "vm_status", return_value=up),
+                    ):
+                        yo.main(argv)
                 self.raised = None
             except yo.YoError as failure:
                 self.raised = failure
@@ -2387,6 +2906,24 @@ class TestCmdStatus(StatusRunner, unittest.TestCase):
         self.helper.assert_not_called()
         self.assertEqual(self.raised.code, 1)
 
+    def test_a_forward_probe_whose_login_ssh_could_not_make_says_so(self):
+        # ssh's own 255 and words, not ssh-add's: the box, not the forward.
+        lost = "ssh: connect to host 127.0.0.1 port 60022: Connection refused\n"
+
+        def login_lost(role, argv):
+            if role is yo.AGENT and tuple(argv) == yo.forwards.OP_PROBE:
+                return yo.proc.GuestRun(argv, yo.SSH_UNREACHABLE, "", lost)
+            return None
+
+        (line,) = self.lines("1password:", ssh_answer=login_lost)
+        self.assertTrue(
+            line.startswith("1password: guest forward not checked — cannot reach "),
+            line,
+        )
+        self.assertIn("  | " + lost.strip(), line)
+        self.assertNotIn("words yo does not know", line)
+        self.assertEqual(self.raised.code, 1)
+
     def test_the_disk_image_is_one_line_in_whole_gib(self):
         image = ("~/.lima/yolobox/disk", 3 * yo.MIB + 5)
         self.assertEqual(
@@ -2406,6 +2943,31 @@ class TestCmdStatus(StatusRunner, unittest.TestCase):
         self.assertIn("disk: /dev/vda2 is crypto_LUKS", outs)
         self.assertIn("disk: guest " + DF_HEALTHY, outs)
         self.assertIsNone(self.raised)
+
+    def test_a_locked_1password_is_said_in_the_forwards_line_and_is_no_failure(self):
+        def no_identities(role, argv):
+            if argv == list(yo.OP_PROBE):
+                return yo.proc.GuestRun(argv, 1, "The agent has no identities.\n", "")
+            return None
+
+        outs = self.run_status(ssh_answer=no_identities)
+        self.assertIn("1password: 1Password lists no key — unlock 1Password", outs)
+        self.assertNotIn("1password: guest forward is up", outs)
+        self.assertIsNone(self.raised)
+
+    def test_a_probe_answer_yo_has_no_name_for_is_a_down_forward_with_its_words(self):
+        def lizard(role, argv):
+            if argv == list(yo.OP_PROBE):
+                return yo.proc.GuestRun(argv, 1, "", "lizard\n")
+            return None
+
+        outs = self.run_status(ssh_answer=lizard)
+        self.assertIn(
+            "1password: guest forward is down (its probe exited 1 with words yo "
+            "does not know: lizard) — restore it with: yo up",
+            outs,
+        )
+        self.assertEqual(self.raised.code, 1)
 
     def test_a_failed_instance_listing_is_a_warning_and_the_report_goes_on(self):
         outs = self.run_status(
@@ -2559,6 +3121,175 @@ class TestCmdStatus(StatusRunner, unittest.TestCase):
         self.assertNotIn("waiting", line)
 
 
+class TestSshConfigFilesBeforeTheFirstSsh(StatusRunner, FakeHome):
+    def test_a_box_from_before_yos_own_ssh_config_gets_it_at_its_first_command(self):
+        # A yo from before them left only Lima's own file in the instance dir.
+        os.makedirs(yo.instance_dir())
+        with open(os.path.join(yo.instance_dir(), "ssh.config"), "w") as legacy:
+            legacy.write("Host lima-yolobox\n")
+
+        def ssh_reads_its_config(role, argv):
+            if not os.path.exists(yo.state.ssh_cfg()):
+                said = "Can't open user config file %s\n" % yo.state.ssh_cfg()
+                return yo.proc.GuestRun(["ssh"], 255, "", said)
+            return None
+
+        outs = self.run_status(argv=["status"], ssh_answer=ssh_reads_its_config)
+        self.assertIsNone(self.raised, outs)
+        self.assertTrue(os.path.exists(yo.state.user_ssh_cfg()))
+
+    # The commands main() writes the files for: they ssh to the box and no other
+    # writer runs before them.
+    ASKING = [
+        (["down"], (yo.vm, "cmd_down")),
+        (["destroy"], (yo.vm, "cmd_destroy")),
+        (["status"], (yo.status, "cmd_status")),
+        (["gc"], (yo.vm, "cmd_gc")),
+        (["aws-check"], (yo.session, "cmd_aws_check")),
+    ]
+
+    def vm_status_asked_by(self, argv, target):
+        """How many times main() asked limactl for the box's state before it ran
+        the command `target`; the box is none."""
+        with (
+            mock.patch.object(yo.LIMA, "require_tool"),
+            mock.patch.object(yo.LIMA, "vm_status", return_value=None) as asked,
+            mock.patch.object(*target),
+        ):
+            try:
+                yo.main(argv)
+            finally:
+                yo.set_box(yo.box.driver, yo.DEFAULT_INSTANCE)
+        return asked.call_count
+
+    def test_a_box_this_machine_never_made_is_not_asked_about(self):
+        for argv, target in self.ASKING:
+            with self.subTest(command=argv[0]):
+                self.assertEqual(self.vm_status_asked_by(argv, target), 0)
+
+    def test_a_box_with_both_files_is_not_asked_about(self):
+        os.makedirs(yo.instance_dir())
+        yo.sshconfig.write_ssh_config()
+        for argv, target in self.ASKING:
+            with self.subTest(command=argv[0]):
+                self.assertEqual(self.vm_status_asked_by(argv, target), 0)
+
+    def test_a_box_from_before_the_files_is_asked_about_once(self):
+        os.makedirs(yo.instance_dir())
+        for argv, target in self.ASKING:
+            with self.subTest(command=argv[0]):
+                self.assertEqual(self.vm_status_asked_by(argv, target), 1)
+
+    def legacy_box(self, status):
+        """A box a yo from before the files made: Lima's own ssh.config only,
+        with the state `status`. Its ssh answers as ssh does when `-F` names a
+        file that is missing, and as `-O check` does by the socket its
+        ControlPath names."""
+        os.makedirs(yo.instance_dir())
+        with open(os.path.join(yo.instance_dir(), "ssh.config"), "w") as legacy:
+            legacy.write("Host lima-yolobox\n")
+        self.ssh_calls = []
+
+        def run(argv, **kwargs):
+            self.assertEqual(argv[0], "ssh", argv)
+            self.ssh_calls.append(argv)
+            config = argv[argv.index("-F") + 1]
+            if not os.path.exists(config):
+                said = "Can't open user config file %s: No such file\r\n" % config
+                return subprocess.CompletedProcess(argv, 255, "", said)
+            (socket,) = [
+                option.split("=", 1)[1]
+                for option in argv
+                if option.startswith("ControlPath=")
+            ]
+            if argv[argv.index("-O") + 1] == "check" and os.path.exists(socket):
+                said = "Master running (pid=4242)\r\n"
+                return subprocess.CompletedProcess(argv, 0, "", said)
+            said = "Control socket connect(%s): No such file\r\n" % socket
+            return subprocess.CompletedProcess(argv, 255, "", said)
+
+        for patcher in (
+            mock.patch.object(yo.LIMA, "require_tool"),
+            mock.patch.object(yo.LIMA, "vm_status", return_value=status),
+            mock.patch.object(yo.proc, "run", run),
+            mock.patch.object(yo.aws, "broker_removals", return_value=[]),
+            mock.patch.object(yo.LIMA, "removals", return_value=[]),
+            mock.patch.object(yo.forwards, "herdr_binary", return_value=None),
+            mock.patch.object(
+                yo.unlock,
+                "boot_stage",
+                return_value=yo.Stage(yo.BootStage.NONE, ""),
+            ),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.addCleanup(yo.set_box, yo.box.driver, yo.DEFAULT_INSTANCE)
+
+    def test_a_stopped_box_from_before_the_files_is_destroyed(self):
+        self.legacy_box(yo.VmStatus(yo.VmState.OFF, "Stopped"))
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.assertEqual(yo.main(["destroy", "--yes"]), 0)
+        self.assertEqual(printed.getvalue(), "yolobox has nothing to destroy\n")
+        self.assertTrue(os.path.exists(yo.state.ssh_cfg()))
+        self.assertTrue(self.ssh_calls)
+
+    def test_a_stopped_box_from_before_the_files_is_stopped(self):
+        self.legacy_box(yo.VmStatus(yo.VmState.OFF, "Stopped"))
+        self.assertEqual(yo.main(["down"]), 0)
+        self.assertTrue(os.path.exists(yo.state.user_ssh_cfg()))
+
+    def test_a_broken_box_gets_no_files_and_no_error_from_writing_them(self):
+        self.legacy_box(yo.VmStatus(yo.VmState.OTHER, "Broken"))
+        with mock.patch.object(
+            yo.LIMA, "ssh_facts", side_effect=yo.BrokenInstance("lima cannot load it")
+        ):
+            yo.sshconfig.ensure_ssh_config_files()
+        self.assertFalse(os.path.exists(yo.state.ssh_cfg()))
+
+    def test_a_master_that_runs_is_found_without_the_files(self):
+        self.legacy_box(yo.VmStatus(yo.VmState.OTHER, "Broken"))
+        open(yo.state.operator_control_path(), "w").close()
+        self.assertEqual(yo.sshx.master_pid(yo.OPERATOR), 4242)
+        self.assertIsNone(yo.sshx.master_pid(yo.AGENT))
+
+    def test_a_broken_box_from_before_the_files_is_destroyed(self):
+        # Its facts cannot be read, so no file is written; ssh's own answer
+        # through the master's socket, which reads no file, says none runs.
+        self.legacy_box(yo.VmStatus(yo.VmState.OTHER, "Broken"))
+        with (
+            mock.patch.object(
+                yo.LIMA, "ssh_facts", side_effect=yo.BrokenInstance("cannot load")
+            ),
+            contextlib.redirect_stdout(io.StringIO()) as printed,
+        ):
+            self.assertEqual(yo.main(["destroy", "--yes"]), 0)
+        self.assertEqual(printed.getvalue(), "yolobox has nothing to destroy\n")
+        self.assertFalse(os.path.exists(yo.state.ssh_cfg()))
+        self.assertTrue(self.ssh_calls)
+        for argv in self.ssh_calls:
+            self.assertEqual(argv[argv.index("-F") + 1], "/dev/null", argv)
+
+    def test_a_command_that_needs_the_missing_file_still_fails_on_it(self):
+        self.legacy_box(yo.VmStatus(yo.VmState.OTHER, "Broken"))
+        with self.assertRaisesRegex(yo.YoError, "Can't open user config file"):
+            yo.sshx.guest_out(["true"])
+
+    def test_a_command_that_writes_the_files_itself_does_not_ask_first(self):
+        os.makedirs(yo.instance_dir())
+        for argv, target in (
+            (["up"], (yo.vm, "vm_up")),
+            (["bootstrap"], (yo.vm, "cmd_bootstrap")),
+            (["disk-grow", "40"], (yo.vm, "cmd_disk_grow")),
+            (["ssh"], (yo.session, "cmd_ssh")),
+        ):
+            with (
+                self.subTest(command=argv[0]),
+                mock.patch.object(yo.sshconfig, "write_ssh_config"),
+                mock.patch.object(yo.sshx, "operator_master", return_value=False),
+            ):
+                self.assertEqual(self.vm_status_asked_by(argv, target), 0)
+
+
 class TestCmdStatusReadsTheGuestBlock(StatusRunner, unittest.TestCase):
     """Every guest fact comes from one `yolobox-guest status` block of
     KEY=value lines; yo judges words, never a tool's output."""
@@ -2600,14 +3331,56 @@ class TestCmdStatusReadsTheGuestBlock(StatusRunner, unittest.TestCase):
         self.assertIn("proxy: yolobox-op-agent.socket is failed", outs)
         self.assertEqual(self.raised.code, 1)
 
-    def test_a_proxy_unit_nothing_has_started_names_the_command_that_starts_it(self):
-        outs = self.run_status(
-            guest=guest_block(**{"yolobox-aws-broker.socket": "inactive"})
+    def inactive_proxy(self, code, stdout):
+        """`yo status` of a box whose AWS proxy socket is inactive, where
+        `systemctl show -p LoadState` of its path unit exits `code` saying
+        `stdout`: the proxy lines, and the path units asked about."""
+        asked = []
+
+        def path_unit(role, argv):
+            if argv[:2] == ["systemctl", "show"]:
+                asked.append((role, argv[-1]))
+                return yo.proc.GuestRun(argv, code, stdout, "")
+            return None
+
+        lines = self.lines(
+            "proxy:",
+            guest=guest_block(**{"yolobox-aws-broker.socket": "inactive"}),
+            ssh_answer=path_unit,
         )
-        self.assertIn(
-            "proxy: yolobox-aws-broker.socket is inactive — start it with: yo up", outs
-        )
+        self.assertEqual(asked, [(yo.OPERATOR, "yolobox-aws-broker.path")])
         self.assertEqual(self.raised.code, 1)
+        return lines
+
+    def test_a_proxy_unit_that_stays_inactive_names_yo_up(self):
+        self.assertIn(
+            "proxy: yolobox-aws-broker.socket is inactive — restore with: yo up",
+            self.inactive_proxy(0, "loaded\n"),
+        )
+
+    def test_a_box_with_no_path_unit_is_named_to_be_recreated_not_up(self):
+        # A box built before the path units: no `yo up` starts its sockets.
+        (_, line) = self.inactive_proxy(0, "not-found\n")
+        self.assertIn("the box has no yolobox-aws-broker.path", line)
+        self.assertIn(yo.state.recreate_chain(), line)
+        self.assertNotIn("yo up", line)
+
+    def test_a_path_unit_systemctl_cannot_name_is_shown_in_its_words(self):
+        for code, stdout in ((0, "lizard\n"), (0, ""), (1, "")):
+            with self.subTest(code=code, stdout=stdout):
+                (_, line) = self.inactive_proxy(code, stdout)
+                self.assertIn(
+                    "yo cannot tell whether the box has yolobox-aws-broker.path: "
+                    "systemctl show exited %d" % code,
+                    line,
+                )
+
+    def test_an_active_proxy_asks_nothing_of_its_path_unit(self):
+        def no_path_unit(role, argv):
+            self.assertNotEqual(argv[:2], ["systemctl", "show"])
+
+        self.run_status(ssh_answer=no_path_unit)
+        self.assertIsNone(self.raised)
 
     def test_a_missing_or_empty_key_is_one_not_reported_warning(self):
         for key in HEALTHY_GUEST:
@@ -3000,6 +3773,12 @@ class FakeBox:
             mock.patch.object(yo.agent, "luks_passphrase", self.luks_passphrase),
             mock.patch.object(yo.agent, "luks_key", self.luks_key),
             mock.patch.object(yo.forwards, "vm_services", self.vm_services),
+            # It reads the stamp in the login that opens the master.
+            mock.patch.object(
+                yo.sshx,
+                "operator_master",
+                side_effect=lambda *a, **k: self.bootstrapped,
+            ),
             mock.patch.object(yo.unlock, "ssh_banner", self.ssh_banner),
             mock.patch.object(yo.sshconfig, "write_ssh_config"),
             mock.patch.object(yo.guest, "ensure_guest_known_hosts"),
@@ -3022,7 +3801,7 @@ class FakeBox:
     def next(script):
         return script.pop(0) if len(script) > 1 else script[0]
 
-    def ssh_banner(self, endpoint):
+    def ssh_banner(self, port):
         # yo reads the banner over a real TCP connection to the box's port,
         # which a real box on this machine would answer. The port sends no
         # banner while both logins would find nothing listening; any other

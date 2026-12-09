@@ -493,7 +493,7 @@ class TestRootLogsInOnlyThroughTheInitrdGate(FakeHome):
             if listener is not None:
                 raise listener
 
-        def read(endpoint):
+        def read(port):
             order.append("banner")
             return banner
 

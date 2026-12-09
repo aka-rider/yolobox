@@ -6,12 +6,16 @@ import subprocess
 from typing import List, NamedTuple, Optional, Sequence
 
 from . import proc, sshconfig, sshx, state, ui
-from .config import AGENT_HOME, FILE_MODE_PRIVATE, HELPER
+from .config import AGENT_HOME, FILE_MODE_PRIVATE, HELPER, SSH_HOST_KEY_TYPES
 from .sshx import AGENT, OPERATOR, SshRole
 from .ui import YoError
 
 
-HOST_KEY_GLOB = "/etc/ssh/ssh_host_*_key.pub"
+# Exactly the keys the box declares, by name: a glob would also read a key a
+# newer sshd generates on its own, whose line yo would refuse.
+HOST_KEY_PATHS = " ".join(
+    "/etc/ssh/ssh_host_%s_key.pub" % key_type for key_type in SSH_HOST_KEY_TYPES
+)
 
 
 def ensure_guest_known_hosts() -> None:
@@ -31,7 +35,7 @@ def ensure_guest_known_hosts() -> None:
     facts = sshx.proved_ssh_facts()
     completed = sshx.ssh_run(
         sshx.host_key_fetch_role(),
-        ["sh", "-c", "cat %s" % HOST_KEY_GLOB],
+        ["sh", "-c", "cat %s" % HOST_KEY_PATHS],
         check=False,
         port=facts.port,
     )
@@ -39,13 +43,13 @@ def ensure_guest_known_hosts() -> None:
         raise YoError(
             "could not fetch the guest's ssh host keys (%s) to pin them for the %r ssh "
             "alias%s"
-            % (HOST_KEY_GLOB, state.box.herdr_alias, proc.what_it_said(completed))
+            % (HOST_KEY_PATHS, state.box.herdr_alias, proc.what_it_said(completed))
         )
 
     lines = sshconfig.known_hosts_lines(completed.stdout)
     if not lines:
         raise YoError(
-            "the guest reported no parseable ssh host keys at %s" % HOST_KEY_GLOB
+            "the guest reported no parseable ssh host keys at %s" % HOST_KEY_PATHS
         )
 
     proc.atomic_write(

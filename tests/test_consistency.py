@@ -387,10 +387,10 @@ class TestPackagersPatchLiteralsConfigHoldsOnce(unittest.TestCase):
         # ship a brew yo that reports "dev".
         nix = (REPO / "nix" / "pkgs" / "yolobox.nix").read_text()
         brew = (REPO / "homebrew" / "yolobox.rb").read_text()
-        patched = re.findall(r"--replace-fail '([^']+)' '", nix) + re.findall(
+        patched = re.findall(r"--replace-fail '([^']+)' ['\"]", nix) + re.findall(
             r"inreplace [^,]+, '([^']+)'", brew
         )
-        self.assertGreaterEqual(len(patched), 3, patched)
+        self.assertGreaterEqual(len(patched), 5, patched)
         lines = (yo.PKG_DIR / "config.py").read_text().splitlines()
         for literal in patched:
             with self.subTest(literal=literal):
@@ -903,7 +903,8 @@ class TestEveryGuestCommandGoesThroughSshx(unittest.TestCase):
                 ("sshx.py", "interactive_argv"): 1,
                 ("sshx.py", "control_argv"): 1,
                 ("unlock.py", "unpinned_argv"): 1,
-                ("sshconfig.py", "ssh_config_reaches_box"): 1,
+                ("sshconfig.py", "ssh_config_reach"): 1,
+                ("sshconfig.py", "written_port"): 1,
             },
         )
 

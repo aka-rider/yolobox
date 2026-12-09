@@ -9,7 +9,12 @@ from dataclasses import dataclass
 from typing import Iterator, Optional, Set
 
 from . import common, proc, ui
-from .config import DEFAULT_INSTANCE
+from .config import (
+    DEFAULT_INSTANCE,
+    ENSURE_FORWARDS_COMMAND,
+    USER_SSH_CONFIG,
+    YO_SSH_CONFIG,
+)
 from .driver import Driver, Removal
 
 # sizeof(sockaddr_un.sun_path) per host OS, as sys.platform spells it: a unix
@@ -178,7 +183,13 @@ def sockets_refusal(directory: str, platform: str) -> Optional[str]:
 
 
 def ssh_cfg() -> str:
-    return os.path.join(instance_dir(), "ssh.config")
+    """The ssh config every ssh yo runs reads (-F): no hook."""
+    return os.path.join(instance_dir(), YO_SSH_CONFIG)
+
+
+def user_ssh_cfg() -> str:
+    """The ssh config ~/.ssh/config includes: the hook, then the same blocks."""
+    return os.path.join(instance_dir(), USER_SSH_CONFIG)
 
 
 def operator_control_path() -> str:
@@ -248,12 +259,15 @@ BOX_LOCK_TAKERS = (
     ("down",),
     ("destroy", "--yes"),
     ("status",),
+    # Hidden; an ssh to the box runs it through the ssh config's hook.
+    (ENSURE_FORWARDS_COMMAND,),
 )
 
 
 def box_lock_holders() -> str:
     """The commands that may hold this box's lock, as a message names them."""
     commands = [yo_cmd(*words) for words in BOX_LOCK_TAKERS]
+    commands[-1] += " (which an ssh to the box runs)"
     return "%s or %s" % (", ".join(commands[:-1]), commands[-1])
 
 
@@ -272,6 +286,16 @@ def box_lock_path() -> str:
     return os.path.join(state_dir(), "%s.box.lock" % box.name)
 
 
+def remove_box_lock(held: HeldBox) -> None:
+    """Delete this box's lock file, the last thing `yo destroy` does under the
+    lock. A yo that waits on the file wakes, finds the path gone, and locks a
+    fresh one (common.held_flock)."""
+    try:
+        os.unlink(box_lock_path())
+    except FileNotFoundError:
+        pass
+
+
 @contextlib.contextmanager
 def box_lock(wait: bool) -> Iterator[HeldBox]:
     """Hold this box's exclusive host-side lock: the one chokepoint between two
@@ -283,7 +307,8 @@ def box_lock(wait: bool) -> Iterator[HeldBox]:
     disk-grow` wait for it, saying so in one line when another yo holds it;
     `yo down` and `yo destroy` refuse instead (`wait` False raises LockBusy),
     since an up in progress may be sending the passphrase that starts the
-    in-place encryption. The lock file is never deleted, `yo destroy` included.
+    in-place encryption. Only `yo destroy` deletes the lock file, as its last step
+    (remove_box_lock); common.held_flock makes a waiter on the old file start over.
     """
     name = box.name
     if name in held_boxes:

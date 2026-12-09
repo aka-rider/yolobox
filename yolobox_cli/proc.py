@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import io
 import os
+import selectors
 import shlex
 import shutil
 import signal
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from typing import Any, BinaryIO, Callable, Dict, Iterator, Optional, Sequence
 
 from . import ui
@@ -189,13 +191,11 @@ def run(
             raise ValueError(
                 "run(filtered=True) cannot honour %s" % ", ".join(unsupported)
             )
-    if guest is not None and timeout is not None:
-        raise ValueError("run(guest=...) caps the session's output and has no timeout")
     try:
         if filtered:
             completed = run_filtered(argv, cwd)
         elif capture and guest is not None:
-            completed = run_capped(argv, stdin, env, merge_stderr, guest, cwd)
+            completed = run_capped(argv, stdin, env, merge_stderr, guest, cwd, timeout)
         else:
             completed = subprocess.run(
                 list(argv),
@@ -237,17 +237,14 @@ def run_capped(
     merge_stderr: bool,
     guest: str,
     cwd: Optional[str],
+    timeout: Optional[float],
 ) -> GuestRun:
     """subprocess.run for a guest session that reads at most GUEST_CAPTURE_LIMIT
     bytes per channel. A channel that overflows kills the session, and the
-    overflow is a YoError naming the account and the channel."""
-    captured: Dict[str, bytes] = {}
-
-    def read(name: str, source: io.BufferedReader, child: subprocess.Popen) -> None:
-        captured[name] = source.read(GUEST_CAPTURE_LIMIT + 1)
-        if len(captured[name]) > GUEST_CAPTURE_LIMIT:
-            child.kill()
-
+    overflow is a YoError naming the account and the channel. With `timeout`
+    the session is killed after that many seconds (subprocess.TimeoutExpired),
+    whoever else holds its pipes: an ssh mux client hands them to its master."""
+    deadline = None if timeout is None else time.monotonic() + timeout
     with subprocess.Popen(
         list(argv),
         stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
@@ -255,34 +252,82 @@ def run_capped(
         stderr=subprocess.STDOUT if merge_stderr else subprocess.PIPE,
         env=tool_env(env),
         cwd=cwd,
+        bufsize=0,
     ) as child:
-        sources = {"stdout": child.stdout}
-        if not merge_stderr:
-            sources["stderr"] = child.stderr
-        readers = [
-            threading.Thread(target=read, args=(name, source, child))
-            for name, source in sources.items()
-        ]
-        for reader in readers:
-            reader.start()
-        if stdin is not None:
-            # A session that ended first breaks the pipe; its exit code and
-            # stderr say why. close() closes the pipe even when its flush fails.
-            with contextlib.suppress(BrokenPipeError):
-                child.stdin.write(stdin)
-            with contextlib.suppress(BrokenPipeError):
-                child.stdin.close()
-        for reader in readers:
-            reader.join()
-    for name, data in captured.items():
-        if len(data) > GUEST_CAPTURE_LIMIT:
-            raise YoError(
-                "the %s's session printed more than %d bytes on %s, so it was "
-                "killed: %s" % (guest, GUEST_CAPTURE_LIMIT, name, shlex.join(argv))
-            )
+        try:
+            captured = capped_output(child, stdin or b"", guest, deadline)
+            child.wait(seconds_left(deadline))
+        except BaseException:
+            child.kill()
+            raise
     return GuestRun(
         list(argv), child.returncode, captured["stdout"], captured.get("stderr")
     )
+
+
+def seconds_left(deadline: Optional[float]) -> Optional[float]:
+    """The time until `deadline` (a time.monotonic() value), never below 0;
+    None for no deadline."""
+    return None if deadline is None else max(0.0, deadline - time.monotonic())
+
+
+def capped_output(
+    child: subprocess.Popen, stdin: bytes, guest: str, deadline: Optional[float]
+) -> Dict[str, bytes]:
+    """What `child` printed on each channel until it closed them all, while
+    `stdin` is fed to it. One select loop, no thread, so a deadline ends it
+    even while another process keeps a pipe open."""
+    channels = {child.stdout: "stdout"}
+    if child.stderr is not None:
+        channels[child.stderr] = "stderr"
+    captured = {name: bytearray() for name in channels.values()}
+    pending = memoryview(stdin)
+    with selectors.DefaultSelector() as selector:
+        for source, name in channels.items():
+            selector.register(source, selectors.EVENT_READ, name)
+        if child.stdin is not None:
+            os.set_blocking(child.stdin.fileno(), False)
+            selector.register(child.stdin, selectors.EVENT_WRITE, None)
+        while selector.get_map():
+            # Judged before every select, as a session that prints without a
+            # pause is always ready.
+            left = seconds_left(deadline)
+            ready = [] if left == 0 else selector.select(left)
+            if not ready:
+                raise subprocess.TimeoutExpired(child.args, 0)
+            for key, _ in ready:
+                if key.data is None:
+                    pending = fed(key.fd, pending)
+                    if not pending:
+                        selector.unregister(key.fileobj)
+                        # A session that ended first breaks the pipe; its exit
+                        # code and stderr say why.
+                        with contextlib.suppress(BrokenPipeError):
+                            child.stdin.close()
+                    continue
+                chunk = os.read(key.fd, GUEST_LINE_LIMIT)
+                if not chunk:
+                    selector.unregister(key.fileobj)
+                    continue
+                captured[key.data] += chunk
+                if len(captured[key.data]) > GUEST_CAPTURE_LIMIT:
+                    raise YoError(
+                        "the %s's session printed more than %d bytes on %s, so it "
+                        "was killed: %s"
+                        % (guest, GUEST_CAPTURE_LIMIT, key.data, shlex.join(child.args))
+                    )
+    return {name: bytes(data) for name, data in captured.items()}
+
+
+def fed(fd: int, pending: memoryview) -> memoryview:
+    """What is left of `pending` after one write to the non-blocking `fd`;
+    nothing when the reader is gone, since its exit code says why."""
+    try:
+        return pending[os.write(fd, pending) :]
+    except BlockingIOError:
+        return pending
+    except BrokenPipeError:
+        return pending[len(pending) :]
 
 
 def checked(

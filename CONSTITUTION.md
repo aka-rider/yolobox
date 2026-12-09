@@ -113,7 +113,7 @@ The rules for changing this repo. Each rule is followed by the reason it exists,
 
 ## yo internals
 
-- ALWAYS keep `YO_VERSION = "dev"` and `YO_SOURCE_REV = "dev"` in `config.py` as those exact lines, once each. The nix build rewrites both and the brew formula rewrites the first; a miss ships a `yo` that reports `dev`.
+- ALWAYS keep `YO_VERSION = "dev"`, `YO_SOURCE_REV = "dev"` and `YO_LAUNCHER = ""` in `config.py` as those exact lines, once each. The nix build rewrites all three and the brew formula rewrites the first and the last; a miss ships a `yo` that reports `dev`, or whose ssh config hook names the launcher inside a brew keg, a path the next upgrade deletes. The nix wrapper `YO_LAUNCHER` names is a store path that a garbage collection can delete too: the hook outlives it only through a profile's `bin/yo` on `PATH` (AGENTS.md).
 - NEVER import `lima` or `libvirt` anywhere but `cli.driver_for`, and ship each host only its own driver. A host runs one driver.
 - ALWAYS refuse a size flag on a box that is not off before anything changes, and name the commands that lead out of its state. A definition applies only to a box that starts, and `yo up` restarts nothing.
 - ALWAYS set `allow_abbrev=False` on every parser. Otherwise a typo's prefix reaches `--yes`.

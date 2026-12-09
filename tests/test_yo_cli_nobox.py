@@ -45,7 +45,6 @@ class TestTypeCallablesReadNoBox(unittest.TestCase):
     def setUp(self):
         patches = [
             mock.patch.object(yo.lima.LIMA, "require_tool"),
-            mock.patch.object(yo.forwards, "ensure_session"),
             host_cpus(),
         ]
         for patch in patches:
