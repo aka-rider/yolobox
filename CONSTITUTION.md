@@ -83,6 +83,7 @@ The rules for changing this repo. Each rule is followed by the reason it exists,
 - ALWAYS let the guest's ssh identity setup live in the guest. Once, a host that read paths the guest can influence followed a symlink to a private key.
 - NEVER set `IdentityAgent` unconditionally in the guest's shared ssh config, and NEVER let an rc file replace an inherited `SSH_AUTH_SOCK`. Either takes the forwarded agent away.
 - NEVER copy a private key into the VM.
+- ALWAYS hand ssh a path through `sshconfig.quoted`, `sshconfig.ssh_opt` or `sshconfig.forward_path`, never `-i` or a bare string. ssh expands `%` and `${NAME}` in those paths, so a raw `$HOME` with a `%` names another file.
 
 ## Network
 
