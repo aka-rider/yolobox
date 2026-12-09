@@ -114,7 +114,7 @@ def fail(msg):
 
 
 def parse_args():
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(allow_abbrev=False)
     p.add_argument("--socket", required=True, metavar="PATH")
     p.add_argument("--control-socket", required=True, metavar="PATH")
     p.add_argument("--watch-pid", type=int, required=True)
