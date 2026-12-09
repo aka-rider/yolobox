@@ -2,7 +2,7 @@
   description = "yolobox: NixOS VM devbox for AI agents";
 
   inputs = {
-    nixpkgs.url = "git+https://github.com/NixOS/nixpkgs.git?ref=nixos-unstable";
+    nixpkgs.url = "git+https://github.com/NixOS/nixpkgs.git?ref=nixos-26.11";
     nixos-lima = {
       url = "git+https://github.com/nixos-lima/nixos-lima.git";
       inputs.nixpkgs.follows = "nixpkgs";
