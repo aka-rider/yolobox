@@ -369,9 +369,13 @@ def reverse_forwards() -> List[Tuple[str, str]]:
     """The reverse forwards of the operator's master, each its name for a
     message and its `-R` spec, `guest socket:host socket`: 1Password's agent,
     and the AWS broker's socket."""
+    pairs = [
+        ("1Password", OP_GUEST_SOCK, state.driver().op_sock()),
+        ("AWS broker", AWS_BROKER_GUEST_SOCK, state.aws_broker_sock()),
+    ]
     return [
-        ("1Password", "%s:%s" % (OP_GUEST_SOCK, state.driver().op_sock())),
-        ("AWS broker", "%s:%s" % (AWS_BROKER_GUEST_SOCK, state.aws_broker_sock())),
+        (name, "%s:%s" % (sshconfig.forward_path(guest), sshconfig.forward_path(host)))
+        for name, guest, host in pairs
     ]
 
 

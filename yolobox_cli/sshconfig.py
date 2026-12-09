@@ -45,36 +45,55 @@ HOST_KEY_TYPE_RE = re.compile(
 HOST_KEY_BLOB_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 
 
-def ssh_opt(key: str, value: str) -> List[str]:
-    """`-o key=value` for ssh's command line, the one place a value is quoted.
+# A value ssh's config parser and its token expansion both read as itself.
+SSH_PLAIN_RE = re.compile(r"[A-Za-z0-9@+=:,./_-]*")
 
-    ssh reads an -o argument as a config line, so a value with whitespace (a
-    socket path under a $HOME with a space) is cut at the first blank unless
-    it is double-quoted, and ssh then fails with exit 255, which reads as a
-    box that cannot be reached. A value holding a double quote has no spelling
-    at all, and is refused rather than mangled."""
-    if '"' in value:
-        raise YoError(
-            "ssh's %s cannot be %r: a value with a double quote cannot be passed "
-            "to ssh" % (key, value)
-        )
-    if any(char.isspace() for char in value):
-        value = '"%s"' % value
+
+def ssh_opt(key: str, value: str) -> List[str]:
+    """`-o key=value` for ssh's command line. ssh reads an -o argument as a
+    config line, so a value that is not plain goes through quoted(), as in the
+    config files."""
+    if not SSH_PLAIN_RE.fullmatch(value):
+        value = quoted(value)
     return ["-o", "%s=%s" % (key, value)]
 
 
+def ssh_expanded(value: str) -> str:
+    """`value` as ssh reads it back after expanding its tokens: a `%` spelled
+    `%%`. Every value yo hands ssh that ssh expands is a path or a name, and a
+    `$HOME` with a `%` would otherwise name another file, or fail as an
+    unknown token. ssh also expands `${NAME}` to an environment variable and
+    has no escape for it, so a value holding `${` is refused."""
+    if "${" in value:
+        raise YoError(
+            "%r cannot be passed to ssh: ssh reads ${ as the start of an "
+            "environment variable" % value
+        )
+    return value.replace("%", "%%")
+
+
 def quoted(value: str) -> str:
-    """A value as an ssh config line takes it: double-quoted, since a blank
-    would end it, and a backslash doubled, since ssh reads `\\\\`, `\\'` and
-    `\\"` inside the quotes as escapes. A double quote is refused, so no
-    value needs that last escape, and so is a control character, which no
-    line can hold."""
+    """A value as an ssh config line or an -o argument takes it: its tokens
+    escaped (ssh_expanded), double-quoted, since a blank would end it, and a
+    backslash doubled, since ssh reads `\\\\`, `\\'` and `\\"` inside the
+    quotes as escapes. ssh expands tokens in every keyword yo quotes, the
+    hook's `Match exec` included. A double quote is refused, so no value needs
+    that last escape, and so is a control character, which no line can hold."""
     if '"' in value or any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
         raise YoError(
             "%r cannot be written into an ssh config: it holds a double quote or a "
             "control character" % value
         )
-    return '"%s"' % value.replace("\\", "\\\\")
+    return '"%s"' % ssh_expanded(value).replace("\\", "\\\\")
+
+
+def forward_path(path: str) -> str:
+    """A unix socket path as one side of an ssh forward spec: tokens escaped
+    (ssh_expanded), and in brackets, since a `:` ends the side. A `]` would
+    end the brackets, so it is refused."""
+    if "]" in path:
+        raise YoError("%r cannot be forwarded by ssh: it holds a ]" % path)
+    return "[%s]" % ssh_expanded(path)
 
 
 # What a shell takes as itself, unquoted; every other ASCII character is
@@ -188,13 +207,9 @@ def ensure_forwards_block() -> List[str]:
     with `CanonicalizeHostname` runs the hook in both its passes, and the
     second finds the master and the forwards in place. `originalhost` is the
     name as typed, which no Hostname line above the Include rewrites. The
-    command goes through the shell, and ssh expands %-tokens in it first: a
-    literal % is spelled %%."""
+    command goes through the shell, after ssh expands its tokens."""
     names = [state.box.vm_host, state.box.herdr_alias]
-    return [
-        "Match originalhost %s exec %s"
-        % (",".join(names), quoted(hook_command().replace("%", "%%")))
-    ]
+    return ["Match originalhost %s exec %s" % (",".join(names), quoted(hook_command()))]
 
 
 def ssh_config_blocks(facts: SshFacts) -> List[List[str]]:

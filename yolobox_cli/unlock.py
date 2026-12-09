@@ -111,7 +111,8 @@ def unpinned_argv(remote: str, facts: SshFacts, user: str) -> List[str]:
     here: accept-new would write the initrd's key into known_hosts, and every
     stage-2 connection after it would be refused."""
     return (
-        ["ssh", "-F", "/dev/null", "-i", facts.identity_file]
+        ["ssh", "-F", "/dev/null"]
+        + sshconfig.ssh_opt("IdentityFile", facts.identity_file)
         + sshconfig.ssh_opt("IdentitiesOnly", "yes")
         + sshconfig.ssh_opt("IdentityAgent", facts.identity_agent)
         + sshconfig.ssh_opt("User", user)

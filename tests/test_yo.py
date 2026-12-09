@@ -3079,47 +3079,83 @@ class TestKnownHostsLines(FakeHome):
                         yo.known_hosts_lines(pubkeys)
 
 
-class TestSshOptionValuesSurviveAHomeWithASpace(FakeHome):
-    """Every -o value goes through ssh_opt(): ssh reads the argument as a
-    config line, so an unquoted path with a blank is cut there and ssh exits
-    255, which reads as a box that cannot be reached."""
+class TestSshReadsEveryPathUnderAnAwkwardHome(FakeHome):
+    """ssh reads an -o argument as a config line and expands %-tokens and
+    ${NAME} in every path yo hands it, the sides of a forward included. A
+    blank, a backslash, a quote, a % or a : in $HOME must still reach ssh
+    as the path it is."""
 
-    def effective(self, argv):
+    AWKWARD_HOME = "h o%m\\e:'x %C \u00e9"
+
+    def resolved(self, argv, host):
         completed = subprocess.run(
-            list(argv) + ["-G", yo.box.vm_host],
-            capture_output=True,
-            text=True,
-            check=True,
+            list(argv) + ["-G", host], capture_output=True, text=True, check=True
         )
-        return dict(line.split(" ", 1) for line in completed.stdout.splitlines())
+        lines = [line.split(" ", 1) for line in completed.stdout.splitlines()]
+        effective = dict(lines)
+        for repeated in ("identityfile", "remoteforward"):
+            effective[repeated] = [v for k, v in lines if k == repeated]
+        return effective
 
     @needs_tool("ssh")
-    def test_the_agents_control_path_and_the_forwarded_socket_reach_ssh_whole(self):
+    def test_every_path_option_and_forward_reaches_ssh_as_the_path_it_is(self):
         stub_yo(self)
-        home = os.path.join(self.home, "h o m e")
+        home = os.path.join(self.home, self.AWKWARD_HOME)
         os.makedirs(home)
         with with_home(home):
             os.makedirs(yo.instance_dir())
-            with mock.patch.object(yo.LIMA, "ssh_facts", return_value=LIMA_FACTS):
+            identity = os.path.join(home, ".lima", "_config", "user")
+            facts = yo.SshFacts(60022, "user", identity, yo.LIMA.op_sock())
+            with mock.patch.object(yo.LIMA, "ssh_facts", return_value=facts):
                 yo.sshconfig.write_ssh_config()
-            argv = ["ssh"] + yo.ssh_options(yo.AGENT, mux=True)
-            argv += yo.sshx.forward_agent_opts()
-            effective = self.effective(argv)
-            self.assertEqual(effective["controlpath"], yo.state.agent_control_path())
-            self.assertEqual(effective["forwardagent"], yo.state.driver().op_sock())
+            forwards = []
+            for _, spec in yo.sshx.reverse_forwards():
+                forwards += ["-R", spec]
+            operator = self.resolved(
+                ["ssh"]
+                + yo.ssh_options(yo.OPERATOR, mux=True)
+                + yo.sshx.forward_agent_opts()
+                + forwards,
+                yo.box.vm_host,
+            )
+            agent = self.resolved(
+                ["ssh"] + yo.ssh_options(yo.AGENT, mux=True), yo.box.vm_host
+            )
+            initrd = self.resolved(
+                yo.unlock.operator_argv("true", facts)[:-2], yo.LOOPBACK
+            )
+            op_sock = yo.LIMA.op_sock()
+            self.assertEqual(operator["controlpath"], yo.state.operator_control_path())
+            self.assertEqual(agent["controlpath"], yo.state.agent_control_path())
+            self.assertEqual(
+                operator["userknownhostsfile"], yo.state.known_hosts_path()
+            )
+            self.assertEqual(
+                operator["remoteforward"],
+                [
+                    "%s %s" % (yo.OP_GUEST_SOCK, op_sock),
+                    "%s %s" % (yo.AWS_BROKER_GUEST_SOCK, yo.state.aws_broker_sock()),
+                ],
+            )
+        self.assertIn(self.AWKWARD_HOME, op_sock)
+        self.assertEqual(operator["forwardagent"], op_sock)
+        for effective in (operator, initrd):
+            self.assertEqual(effective["identityagent"], op_sock)
+            # ssh -G prints IdentityFile before it expands the tokens, as
+            # ssh expands them when it loads the key.
+            self.assertEqual(effective["identityfile"], [identity.replace("%", "%%")])
 
-    def test_a_value_with_a_double_quote_is_refused_not_mangled(self):
-        for value in ('"', 'a"b', '"a b"'):
+    def test_a_value_ssh_cannot_read_back_is_refused_not_mangled(self):
+        for value in ('"', 'a"b', '"a b"', "a\tb", "a\x7fb", "/a${HOME}b"):
             with self.subTest(value=value):
-                with self.assertRaisesRegex(yo.YoError, "double quote"):
+                with self.assertRaises(yo.YoError):
                     yo.ssh_opt("ControlPath", value)
 
-    def test_a_plain_value_is_not_quoted_and_a_blank_one_is(self):
-        self.assertEqual(yo.ssh_opt("User", "agent"), ["-o", "User=agent"])
-        self.assertEqual(yo.ssh_opt("User", ""), ["-o", "User="])
-        self.assertEqual(
-            yo.ssh_opt("ControlPath", "/a b/c\td"), ["-o", 'ControlPath="/a b/c\td"']
-        )
+    def test_a_socket_path_ssh_cannot_forward_is_refused(self):
+        for path in ("/a]b", "/a${HOME}b"):
+            with self.subTest(path=path):
+                with self.assertRaises(yo.YoError):
+                    yo.sshconfig.forward_path(path)
 
 
 class TestEnsureGuestKnownHosts(FakeHome):

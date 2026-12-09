@@ -2137,7 +2137,7 @@ class FakeOperatorSsh:
             )
         assert action == "forward", argv
         spec = argv[argv.index("-R") + 1]
-        refused = spec.split(":", 1)[0] in self.refused_guest_socks
+        refused = spec[1:].split("]", 1)[0] in self.refused_guest_socks
         if not self.master_up or self.refuse_forwards or refused:
             return subprocess.CompletedProcess(
                 argv, yo.SSH_UNREACHABLE, "", "mux_client_forward: forwarding failed\n"
@@ -2185,8 +2185,8 @@ class FakeOperatorSsh:
 def wanted_specs():
     """The two reverse forwards the operator's master carries, as ssh is told them."""
     return [
-        "%s:%s" % (yo.OP_GUEST_SOCK, yo.LIMA.op_sock()),
-        "%s:%s" % (yo.AWS_BROKER_GUEST_SOCK, yo.state.aws_broker_sock()),
+        "[%s]:[%s]" % (yo.OP_GUEST_SOCK, yo.LIMA.op_sock()),
+        "[%s]:[%s]" % (yo.AWS_BROKER_GUEST_SOCK, yo.state.aws_broker_sock()),
     ]
 
 
@@ -2370,7 +2370,7 @@ class TestEveryCommandThatOpensTheOperatorMasterDeclaresTheForwards(FakeHome):
                 self.assertEqual(first[first.index("-O") :][:2], ["-O", "forward"])
                 self.assertEqual(
                     first[first.index("-R") + 1],
-                    "/run/yolobox-op/agent.sock:%s" % yo.LIMA.op_sock(),
+                    "[/run/yolobox-op/agent.sock]:[%s]" % yo.LIMA.op_sock(),
                 )
                 (login, *_) = self.ssh.logins()
                 self.assertLess(
@@ -2585,7 +2585,7 @@ class TestEnsureForwardsCommand(FakeHome):
         self.assertEqual(first[first.index("-O") :][:3], ["-O", "forward", "-R"])
         self.assertEqual(
             first[first.index("-R") + 1],
-            "/run/yolobox-op/agent.sock:%s" % yo.LIMA.op_sock(),
+            "[/run/yolobox-op/agent.sock]:[%s]" % yo.LIMA.op_sock(),
         )
         # yo's own ssh reads the file without the hook.
         argv[1] = yo.ssh_cfg()

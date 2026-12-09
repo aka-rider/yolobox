@@ -640,7 +640,7 @@ class TestUnpinnedSshArgv(FakeHome):
         argv = yo.unlock.operator_argv("true", self.FACTS)
         self.assertEqual(argv[-2:], ["127.0.0.1", "true"])
         self.assertIn("Port=61234", argv)
-        self.assertEqual(argv[argv.index("-i") + 1], "/k/user")
+        self.assertIn("IdentityFile=/k/user", argv)
         self.assertIn("IdentityAgent=none", argv)
 
     def test_the_operator_is_the_host_account_and_root_needs_the_proved_initrd(self):

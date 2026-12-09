@@ -1154,9 +1154,9 @@ class TestSshConfig(LibvirtCase):
         self.host.tagged_domain("box", 61234)
         argv = self.box.unlock.operator_argv("true", self.driver.ssh_facts())
         self.assertIn("IdentityAgent=%s" % self.driver.op_sock(), argv)
-        self.assertEqual(
-            argv[argv.index("-i") + 1],
-            os.path.join(self.box.instance_dir(), "operator.pub"),
+        self.assertIn(
+            "IdentityFile=%s" % os.path.join(self.box.instance_dir(), "operator.pub"),
+            argv,
         )
         self.assertIn("IdentitiesOnly=yes", argv)
         self.assertIn("Port=61234", argv)
@@ -1171,7 +1171,8 @@ class TestSshConfig(LibvirtCase):
         with mock.patch.object(mac.box.driver, "ssh_port", return_value=60022):
             argv = mac.unlock.operator_argv("true", mac.box.driver.ssh_facts())
         self.assertIn("IdentityAgent=none", argv)
-        self.assertTrue(argv[argv.index("-i") + 1].endswith(".lima/_config/user"))
+        (identity,) = [arg for arg in argv if arg.startswith("IdentityFile=")]
+        self.assertTrue(identity.endswith(".lima/_config/user"))
 
 
 class TestPreconditions(LibvirtCase):
@@ -2660,7 +2661,7 @@ class TestEnsureSession(LibvirtCase):
     def assert_forwarded_both_sockets_then_the_port(self, printed):
         self.assertEqual(
             self.reverse_forwards()[0],
-            "/run/yolobox-op/agent.sock:%s" % self.driver.op_sock(),
+            "[/run/yolobox-op/agent.sock]:[%s]" % self.driver.op_sock(),
         )
         self.assertEqual(len(self.reverse_forwards()), 2)
         (port_forward,) = [argv for argv in self.host.forwarded if "-L" in argv]
