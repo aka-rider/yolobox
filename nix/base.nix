@@ -335,10 +335,20 @@ in
   # definition" at every login from Ghostty, kitty, WezTerm, foot or alacritty.
   environment.enableAllTerminfo = true;
 
+  # A login shell inside a herdr pane inherits that pane's SSH_AUTH_SOCK (a link
+  # that follows the registered agent), so the shell keeps an inherited value
+  # and exports the box's socket only when it has none. The other variables
+  # are the box's alone.
   environment.extraInit = ''
     if [ "$(id -un)" = ${lib.escapeShellArg facts.agent_user} ]; then
       ${lib.concatStringsSep "\n" (lib.mapAttrsToList
-        (name: value: "export ${name}=${lib.escapeShellArg value}")
+        (
+          name: value:
+          if name == "SSH_AUTH_SOCK" then
+            "[ -n \"\${${name}:-}\" ] || ${name}=${lib.escapeShellArg value}; export ${name}"
+          else
+            "export ${name}=${lib.escapeShellArg value}"
+        )
         yolobox.agentEnv)}
     fi
   '';
