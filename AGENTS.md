@@ -179,7 +179,7 @@ A change is done when:
 
 ### Before a release
 
-The release is a GitHub release with tag `vX.Y.Z` published from the tip of `main`. The workflow writes `.version` and moves the tag. The next one is `v2.1.0`, and it recreates the box. A box an older `yo` built has no path units that start its proxy sockets, and this `yo` no longer runs `systemctl start` on them. So on a box that is not rebuilt the 1Password socket never starts, and `yo up` cannot start it. `yo status` and `yo up` name the recreate once they see the path unit missing. The ssh config hook that runs `yo _ensure-forwards` also moved from Lima's own `ssh.config` into `user.ssh.config` beside it (and its libvirt equivalent), so every operator's `~/.ssh/config` `Include` line changes. The release note tells operators three things. Replace that line. Recreate the box. Expect the 1Password forward back with the first ssh after the operator's master died while the box kept running, and after a reboot with `yo up`, which unlocks the box and declares the forwards. Run these live first. Until each one passes, it is unproven:
+The release is a GitHub release with tag `vX.Y.Z` published from the tip of `main`. The workflow writes `.version` and moves the tag. Run these live first. Until each one passes, it is unproven:
 
 - The box's evaluation and build for the x86_64 and aarch64 guests, and shellcheck over `verify.yml`'s list.
 - `box-hardening-e2e.sh` and `box-libvirt-check.sh` on throwaway boxes, on a Mac and on a Linux host.
