@@ -48,6 +48,9 @@ HOST_KEY_BLOB_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
 # A value ssh's config parser and its token expansion both read as itself.
 SSH_PLAIN_RE = re.compile(r"[A-Za-z0-9@+=:,./_-]*")
 
+# A word that every OpenSSH and the shell read in a Match exec as itself.
+HOOK_PLAIN_RE = re.compile(r"[A-Za-z0-9@%+=:,./_-]+")
+
 
 def ssh_opt(key: str, value: str) -> List[str]:
     """`-o key=value` for ssh's command line. ssh reads an -o argument as a
@@ -76,9 +79,9 @@ def quoted(value: str) -> str:
     """A value as an ssh config line or an -o argument takes it: its tokens
     escaped (ssh_expanded), double-quoted, since a blank would end it, and a
     backslash doubled, since ssh reads `\\\\`, `\\'` and `\\"` inside the
-    quotes as escapes. ssh expands tokens in every keyword yo quotes, the
-    hook's `Match exec` included. A double quote is refused, so no value needs
-    that last escape, and so is a control character, which no line can hold."""
+    quotes as escapes. ssh expands tokens in every keyword yo quotes. A double
+    quote is refused, so no value needs that last escape, and so is a control
+    character, which no line can hold."""
     if '"' in value or any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
         raise YoError(
             "%r cannot be written into an ssh config: it holds a double quote or a "
@@ -94,21 +97,6 @@ def forward_path(path: str) -> str:
     if "]" in path:
         raise YoError("%r cannot be forwarded by ssh: it holds a ]" % path)
     return "[%s]" % ssh_expanded(path)
-
-
-# What a shell takes as itself, unquoted; every other ASCII character is
-# escaped with a backslash. A character past ASCII is no shell syntax.
-SHELL_PLAIN_RE = re.compile(r"[A-Za-z0-9@%+=:,./_-]")
-
-
-def shell_word(word: str) -> str:
-    """`word` as the shell reads it back, each special character behind a
-    backslash. Never a quote character the shell itself adds, so the hook
-    command holds a double quote only where `word` does (quoted refuses it)."""
-    return "".join(
-        char if ord(char) > 0x7F or SHELL_PLAIN_RE.fullmatch(char) else "\\" + char
-        for char in word
-    )
 
 
 def ssh_logged(text: str) -> str:
@@ -187,12 +175,18 @@ def hook_launcher() -> str:
 
 
 def hook_command() -> str:
-    """The shell command of the hook, as ssh runs it."""
-    return "%s %s %s; exit 1" % (
-        shell_word(hook_launcher()),
-        ENSURE_FORWARDS_COMMAND,
-        shell_word(state.box.name),
-    )
+    """The shell command of the hook, as ssh runs it. Its words are plain and
+    never escaped, since OpenSSH reads backslashes in a `Match exec` from 9.9
+    on and not before."""
+    launcher = hook_launcher()
+    for word in (launcher, state.box.name):
+        if not HOOK_PLAIN_RE.fullmatch(word):
+            raise YoError(
+                "%r cannot hook ssh's config: OpenSSH before 9.9 reads no "
+                "escapes in Match exec, so yo on such a path cannot run there; "
+                "install yo on a path of letters, digits and @%%+=:,./_-" % word
+            )
+    return "%s %s %s; exit 1" % (launcher, ENSURE_FORWARDS_COMMAND, state.box.name)
 
 
 def ensure_forwards_block() -> List[str]:
@@ -207,7 +201,7 @@ def ensure_forwards_block() -> List[str]:
     with `CanonicalizeHostname` runs the hook in both its passes, and the
     second finds the master and the forwards in place. `originalhost` is the
     name as typed, which no Hostname line above the Include rewrites. The
-    command goes through the shell, after ssh expands its tokens."""
+    command goes through the shell."""
     names = [state.box.vm_host, state.box.herdr_alias]
     return ["Match originalhost %s exec %s" % (",".join(names), quoted(hook_command()))]
 
@@ -351,7 +345,7 @@ class Reach:
 def ssh_config_reach() -> Reach:
     """What a bare `ssh <vm_host>` reads, by ssh's own account: `ssh -v -G`
     reads ~/.ssh/config, names each file it reads and each Match exec command
-    it would run (in its log's escaping, ssh_logged), and says which known_hosts and which name in it it would pin
+    it would run, and says which known_hosts and which name in it it would pin
     against. It runs no hook: the exec runs in $SHELL, here `false`, which
     runs nothing and fails the Match as the hook's `exit 1` does.
 
@@ -395,7 +389,7 @@ def ssh_config_reach() -> Reach:
     effective = completed.stdout.splitlines()
     return Reach(
         hooked=(
-            "debug1: Executing command: '%s'" % ssh_logged(hook_command()) in logged
+            "debug1: Executing command: '%s'" % hook_command() in logged
             and "userknownhostsfile %s" % state.known_hosts_path() in effective
             and "hostkeyalias %s" % state.box.vm_host in effective
         ),

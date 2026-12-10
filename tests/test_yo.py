@@ -2163,14 +2163,6 @@ class TestSshConfigReachesBox(FakeHome):
         self.assertTrue(self.reaches())
         self.assertEqual(logged(self.yo_log), [])
 
-    def test_the_hook_of_a_yo_on_an_awkward_path_is_found(self):
-        stub_yo(self, suffix=AWKWARD_PATH_SUFFIX)
-        with open(self.instance_cfg, "w") as handle:
-            handle.write("\n".join(yo.sshconfig.ensure_forwards_block()) + "\n")
-            handle.write(self.block)
-        self.write_config("Include %s\n" % self.instance_cfg)
-        self.assertTrue(self.reaches())
-
     def test_a_file_with_the_box_block_and_no_hook_does_not_reach_it(self):
         # A Linux host's older line reaches the instance's ssh.config, which
         # pins as yo does and runs no hook.
@@ -2549,11 +2541,6 @@ LIMA_BLOCK = (
 )
 
 
-# A launcher's directory name that holds what ssh's config, its %-tokens and
-# the shell each read as syntax, and a character past ASCII.
-AWKWARD_PATH_SUFFIX = " o'neil a%b\\c\\'d \u00e9"
-
-
 def stub_yo(test, suffix=""):
     """A `yo` that only logs its arguments, installed as the running yo's
     launcher, so a test that has a real ssh read the config starts no real yo
@@ -2730,10 +2717,15 @@ class TestWriteSshConfig(SshConfigCase):
         ):
             self.assertIn("\n  " + line + "\n", block + "\n", line)
 
-    def test_a_yo_on_a_path_with_a_double_quote_cannot_be_hooked(self):
-        stub_yo(self, suffix=' a"b')
-        with self.assertRaisesRegex(yo.YoError, "double quote"):
-            self.write()
+    def test_a_yo_on_a_path_that_is_not_plain_cannot_be_hooked(self):
+        for suffix in (" a", "o'neil", "a\\b", ' a"b', "\u00e9"):
+            with self.subTest(suffix=suffix):
+                launcher = os.path.join(
+                    os.path.dirname(stub_yo(self, suffix=suffix)), "yo"
+                )
+                with self.assertRaises(yo.YoError) as raised:
+                    self.write()
+                self.assertIn(repr(launcher), str(raised.exception))
 
     def test_both_blocks_pin_under_the_one_alias(self):
         aliases = re.findall(r"^\s*HostKeyAlias (.*)$", self.write(), re.M)
@@ -2866,15 +2858,6 @@ class TestWriteSshConfig(SshConfigCase):
         self.write()
         self.effective(["ssh", "-F", yo.user_ssh_cfg()], "lima-other")
         self.assertEqual(logged(self.yo_log), [])
-
-    @needs_tool("ssh")
-    def test_any_character_but_a_double_quote_in_the_path_of_yo_survives(self):
-        # A blank, a quote, a backslash and a % are each syntax to ssh's
-        # config, its %-tokens or the shell.
-        log = stub_yo(self, suffix=AWKWARD_PATH_SUFFIX)
-        self.write()
-        self.effective(["ssh", "-F", yo.user_ssh_cfg()])
-        self.assertEqual(logged(log), ["_ensure-forwards %s" % yo.box.name])
 
     @needs_tool("ssh")
     def test_no_role_forwards_an_agent_whatever_a_later_block_says(self):
