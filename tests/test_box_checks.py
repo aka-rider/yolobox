@@ -843,6 +843,42 @@ class BoxCheck(ShellCase):
         )
         self.assert_fail(result, "strace -p on an agent process did not attach")
 
+    # -- the sysctls ---------------------------------------------------
+
+    def check_sysctls(self, port_range="10240\\t32767", kptr="2"):
+        """check_sysctls on a box that states a two-field sysctl and, after it,
+        another one. The kernel prints the fields tab-separated, and sysctl
+        drains its stdin, as sudo does when it relays it."""
+        self.write_facts(
+            dict(
+                FACTS,
+                YOLOBOX_SYSCTLS="net.ipv4.ip_local_port_range=10240 32767\n"
+                "kernel.kptr_restrict=2",
+            )
+        )
+        self.fake(
+            "sysctl",
+            "#!/bin/sh\ncat >/dev/null\ncase $2 in\n"
+            "net.ipv4.ip_local_port_range) printf '%s\\n' ;;\n"
+            "kernel.kptr_restrict) echo '%s' ;;\n"
+            "esac\n" % (port_range, kptr),
+        )
+        return self.run_check("check_sysctls")
+
+    def test_a_sysctl_of_two_fields_reads_back(self):
+        self.assert_passes(self.check_sysctls())
+
+    def test_a_sysctl_of_two_fields_with_another_value_fails(self):
+        self.assert_fail(
+            self.check_sysctls(port_range="32768\\t60999"),
+            "sysctl net.ipv4.ip_local_port_range is 32768 60999, want 10240 32767",
+        )
+
+    def test_a_sysctl_after_one_of_two_fields_is_still_checked(self):
+        self.assert_fail(
+            self.check_sysctls(kptr="0"), "sysctl kernel.kptr_restrict is 0, want 2"
+        )
+
     # -- a box that meets each check -----------------------------------
 
     def assert_passes(self, result):

@@ -126,7 +126,8 @@ let
   computedFacts = {
     YOLOBOX_AGENT_GROUPS = lib.concatStringsSep " " agentGroups;
     YOLOBOX_WRAPPERS = lib.concatStringsSep " " (lib.mapAttrsToList (name: w: "${name}=${w.capabilities}") keptWrappers);
-    YOLOBOX_SYSCTLS = lib.concatStringsSep " " (lib.mapAttrsToList (key: value: "${key}=${toString value}") sysctls);
+    # One name=value a line: a value may hold several fields.
+    YOLOBOX_SYSCTLS = lib.concatStringsSep "\n" (lib.mapAttrsToList (key: value: "${key}=${toString value}") sysctls);
     YOLOBOX_KERNEL_PARAMS = lib.concatStringsSep " " config.boot.kernelParams;
     YOLOBOX_PROC_OPTIONS = lib.concatStringsSep " " config.boot.specialFileSystems."/proc".options;
   };

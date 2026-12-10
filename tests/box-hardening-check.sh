@@ -140,13 +140,14 @@ load_facts() {
 
 # Every sysctl nix/hardening.nix sets reads back its value.
 check_sysctls() {
-    local pair name want got
-    for pair in ${YOLOBOX_SYSCTLS}; do
-        name=${pair%%=*}
-        want=${pair#*=}
-        got=$(sudo -n sysctl -n "${name}") || fail "sysctl ${name} is unreadable"
+    local name want got
+    while IFS='=' read -r name want; do
+        # sudo relays its stdin, which here is the rest of the list.
+        got=$(sudo -n sysctl -n "${name}" </dev/null) || fail "sysctl ${name} is unreadable"
+        # The kernel prints the fields of a value tab-separated.
+        got=${got//$'\t'/ }
         [ "${got}" = "${want}" ] || fail "sysctl ${name} is ${got}, want ${want}"
-    done
+    done <<<"${YOLOBOX_SYSCTLS}"
     ok "sysctls read back their hardened values"
 }
 
