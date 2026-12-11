@@ -108,9 +108,10 @@ let
     "net.ipv6.conf.default.accept_source_route" = 0;
     # nixos-lima sets 0, so the agent could bind sshd's port 22 whenever sshd is not holding it
     "net.ipv4.ip_unprivileged_port_start" = 1024;
-    # passt opens each guest UDP flow on the host with the guest's own source port, and the host
-    # holds ports of its own in 32768-60999 (Syncthing, tailscaled, WireGuard). Keep the guest's
-    # ephemeral ports below that range, so a guest DNS query never loses its port to a host program.
+    # passt opens each guest UDP flow on the host with the guest's own source port. The host holds
+    # ports of its own in 32768-60999 (tailscaled, WireGuard), so keep the guest's ephemeral ports
+    # below that range. This narrows the collision window only: a host program with a fixed UDP
+    # port inside 10240-32767 can still drop a guest DNS query.
     "net.ipv4.ip_local_port_range" = "10240 32767";
   };
 
