@@ -421,6 +421,7 @@ in
     unzip
     devbox
     awscli2
+    xclip
   ];
 
   environment.etc.${lib.removePrefix "/etc/" facts.version_stamp}.text = version + "\n";
