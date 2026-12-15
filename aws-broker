@@ -66,6 +66,8 @@ LOGGED_PATH_MAX = 256
 # The guest chooses how often the broker writes a line, so broker.log rolls
 # over to broker.log.1 at this size and the two never hold more than twice it.
 LOG_MAX_BYTES = 1 << 20
+# Every broker.log line starts with its UTC time in this format.
+LOG_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 
 def clip(text, limit=LOGGED_PATH_MAX):
@@ -75,7 +77,8 @@ def clip(text, limit=LOGGED_PATH_MAX):
 
 
 def log(msg):
-    sys.stderr.write(sanitize(msg) + "\n")
+    stamp = datetime.now(timezone.utc).strftime(LOG_TIME_FORMAT)
+    sys.stderr.write(f"{stamp} {sanitize(msg)}\n")
     sys.stderr.flush()
 
 

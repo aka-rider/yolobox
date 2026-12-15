@@ -1090,6 +1090,13 @@ class TestServedRequests(ServedBroker):
         self.assertIn("broker.log", body)
         self.assertIn("123456789012", self.logged())
 
+    def test_every_broker_log_line_starts_with_a_utc_timestamp(self):
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            REAL_LOG("hello")
+        self.assertRegex(
+            stderr.getvalue(), r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ hello\n\Z"
+        )
+
     def test_unexpected_exception_is_a_clean_500_and_logged(self):
         boom = RuntimeError("secret detail /Users/user/x")
         for path in ["/creds/dev", "/health"]:
