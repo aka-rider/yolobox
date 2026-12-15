@@ -27,7 +27,7 @@ from typing import (
 from . import common, proc, sshx, state, ui
 from .config import AGENT_HOME, FILE_MODE_PRIVATE, HELPER, SCRIPT_DIR
 from .driver import Removal
-from .sshx import AGENT
+from .sshx import AGENT, OPERATOR
 from .ui import YoError
 
 
@@ -76,6 +76,12 @@ def checked_pid(value: object) -> Optional[int]:
     if isinstance(value, int) and value > 1:
         return value
     return None
+
+
+def operator_master_pid() -> Optional[int]:
+    """The pid of the operator's ssh master, which the broker of a box without a
+    host agent lives with (a driver's keepalive_pid); None when none answers."""
+    return checked_pid(sshx.master_pid(OPERATOR))
 
 
 AWS_REGION_RE = re.compile(r"[a-z]{2,4}(-[a-z]+)+-\d+", re.ASCII)

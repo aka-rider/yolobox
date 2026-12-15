@@ -16,13 +16,13 @@ from .config import (
     AGENT_USER,
     ENSURE_FORWARDS_COMMAND,
     FILE_MODE_PRIVATE,
-    LOOPBACK,
     SCRIPT_DIR,
     SSH_CONFIG_INCLUDE_LINE,
     SSH_HOST_KEY_TYPES,
+    STATE_INSTANCES_DIR,
     YO_LAUNCHER,
 )
-from .driver import BrokenInstance, SshFacts
+from .driver import BrokenInstance, SshAddress, SshFacts
 from .ui import YoError
 
 
@@ -120,7 +120,7 @@ def host_block(host: str, facts: SshFacts, user: str, control_path: str) -> List
     says after the Include line changes how yo's roles connect."""
     return [
         "Host %s" % host,
-        "  Hostname %s" % LOOPBACK,
+        "  Hostname %s" % facts.host,
         "  Port %d" % facts.port,
         "  User %s" % user,
         "  IdentityFile %s" % quoted(facts.identity_file),
@@ -248,17 +248,17 @@ def write_ssh_config() -> None:
             proc.atomic_write(path, text, FILE_MODE_PRIVATE)
 
 
-def written_port() -> int:
-    """The box's port as yo's own ssh config names it, by ssh's own reading of
-    the file: the port every ssh yo runs dials, known with ssh alone, without
-    the driver's tool."""
+def written_endpoint() -> SshAddress:
+    """The box's host and port as yo's own ssh config names them, by ssh's own
+    reading of the file: the address every ssh yo runs dials, known with ssh
+    alone, without the driver's tool."""
     argv = ["ssh", "-G", "-F", state.ssh_cfg(), state.box.vm_host]
     resolved = proc.checked(proc.run(argv), shlex.join(argv))
-    for line in resolved.stdout.splitlines():
-        key, _, value = line.partition(" ")
-        if key == "port" and value.isdigit():
-            return int(value)
-    raise YoError("%s printed no port" % shlex.join(argv))
+    printed = dict(line.partition(" ")[::2] for line in resolved.stdout.splitlines())
+    host, port = printed.get("hostname"), printed.get("port", "")
+    if not host or not proc.is_ascii_number(port):
+        raise YoError("%s printed no hostname and port" % shlex.join(argv))
+    return SshAddress(host, int(port))
 
 
 def ensure_ssh_config_files() -> None:
@@ -274,7 +274,7 @@ def ensure_ssh_config_files() -> None:
         return
     if not os.path.isdir(state.instance_dir()):
         return
-    if state.driver().vm_status() is None:
+    if not state.driver().exists():
         return
     try:
         write_ssh_config()
@@ -324,7 +324,7 @@ FIRST_CONTACT_OPTS = [
 # `ssh.config`: Lima's own on a Mac, whose block then follows yo's, and on Linux
 # a file no yo writes any more, which has no hook.
 LEGACY_INCLUDE_LINE = (
-    "Include ~/.local/state/yolobox/instances/*/ssh.config ~/.lima/*/ssh.config"
+    "Include ~/%s/*/ssh.config ~/.lima/*/ssh.config" % STATE_INSTANCES_DIR
 )
 
 

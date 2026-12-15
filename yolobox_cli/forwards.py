@@ -15,6 +15,7 @@ from . import aws, common, proc, sshconfig, sshx, state, ui, unlock
 from .config import (
     AGENT_AWS_BROKER_SOCK,
     AWS_BROKER_PROXY_UNIT,
+    NO_KEY_NOTICE,
     OP_AGENT_PROXY_UNIT,
     SSH_CONFIG_INCLUDE_LINE,
 )
@@ -96,7 +97,7 @@ def add_herdr_machine(herdr: str, ssh_config_includes_the_vm: bool) -> None:
         )
         ui.err(
             "    Add this line to the top of ~/.ssh/config, then run %s again:"
-            % state.yo_cmd("bootstrap")
+            % state.hint(state.driver().hints.register_remedy)
         )
         ui.err("        %s" % SSH_CONFIG_INCLUDE_LINE)
         return
@@ -136,10 +137,6 @@ def op_agent_answer(completed: subprocess.CompletedProcess) -> OpAgent:
     if any(words in said for words in DEAD_WORDS):
         return OpAgent.DEAD
     return OpAgent.UNKNOWN
-
-
-# What yo tells the operator while the forward is up and 1Password lists no key.
-NO_KEY_NOTICE = "1Password lists no key — unlock 1Password"
 
 
 @dataclass(frozen=True)
@@ -204,6 +201,12 @@ OP_PROBE = ("sh", "-c", "trap '' PIPE; exec ssh-add -l")
 
 def one_password_forward() -> ReverseForward:
     return ReverseForward("1password", OP_AGENT_PROXY_UNIT, OP_PROBE, judge_op_agent)
+
+
+def op_forward() -> Optional[ReverseForward]:
+    """The 1Password forward this device's box has, None on a host without a
+    1Password of its own: it holds a forwarded agent, which no box is handed."""
+    return one_password_forward() if state.driver().forwards_op() else None
 
 
 def aws_broker_forward() -> ReverseForward:
@@ -290,7 +293,8 @@ def vm_services() -> bool:
     is down. True when the guest has AWS. They serve the agent, whose login the
     caller has checked."""
     has_aws = aws.ensure_aws_broker()
-    used = [one_password_forward()]
+    op = op_forward()
+    used = [] if op is None else [op]
     if has_aws:
         used.append(aws_broker_forward())
     require_forwards(used)
@@ -338,14 +342,14 @@ def ensure_forwards() -> None:
 
 def unreachable_reason(failure: sshx.Unreachable) -> str:
     """Why ssh could not reach the box, in one line: a box in its initrd says
-    so and names the unlock, read off its banner as `yo status` reads it, on
-    the port yo's own ssh config names, so the hook needs ssh alone; any
+    so and names the unlock, read off its banner as `yo status` reads it, at
+    the host and port yo's own ssh config names, so the hook needs ssh alone; any
     other failure is yo's own first line and the last line ssh said, not the
     whole of ssh's banner."""
-    if unlock.endpoint_kind(sshconfig.written_port()).kind is Endpoint.INITRD:
+    if unlock.endpoint_kind(sshconfig.written_endpoint()).kind is Endpoint.INITRD:
         return "%s; unlock it with: %s" % (
             unlock.waiting_in_initrd(),
-            state.yo_cmd("up"),
+            state.box_cmd("up"),
         )
     head = " ".join((failure.message or "").splitlines()[0].split())
     said = ui.last_line(failure.said)

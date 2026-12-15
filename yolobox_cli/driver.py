@@ -231,47 +231,104 @@ class VmStatus(NamedTuple):
     word: str  # the host tool's own word, for messages ("Broken", "paused")
 
 
+class SshAddress(NamedTuple):
+    """Where the box's sshd listens: the host and port that ssh dials and that
+    its banner is read from."""
+
+    host: str
+    port: int
+
+    @property
+    def hostport(self) -> str:
+        """`host:port`, as a message names it."""
+        return "%s:%d" % (self.host, self.port)
+
+
 class SshFacts(NamedTuple):
-    """How ssh reaches the box's sshd on this host's loopback as the operator:
-    what yo writes into the instance's ssh config, and what the initrd probes
-    dial before that file exists."""
+    """How ssh reaches the box's sshd as the operator: what yo writes into the
+    instance's ssh config, and what the initrd probes dial before that file
+    exists. A box of this host is reached on its loopback, a box on another
+    host at that host's address; every driver states its host."""
 
     port: int
     user: str
     identity_file: str
     identity_agent: str  # "none" when the identity is a plain key file
+    host: str
+
+    @property
+    def address(self) -> SshAddress:
+        return SshAddress(self.host, self.port)
 
 
 class DriverHints(NamedTuple):
     """The prose a driver lends to shared messages. `{name}` is the machine,
-    `{vm_name}` the driver's name for it, `{dir}` its instance directory
-    (state.hint fills them in)."""
+    `{vm_name}` the driver's name for it, `{dir}` its instance directory, `{yo}`
+    the `yo` command that selects it (state.hint fills them in)."""
 
     keepalive_name: str  # whose pid keepalive_pid() is ("host agent", "ssh master")
+    # What `yo destroy` costs, said before the command that does it.
+    destroy_effect: str = "Everything on {name} is lost."
+    # What registers the box on this device again, once ~/.ssh/config reaches it.
+    register_remedy: str = "{yo} bootstrap"
+    # The start of a command line that acts on the box itself (builds it,
+    # destroys it, asks whether it is up), to which the command word is
+    # appended: a box of another host has these on its host.
+    box_yo: str = "{yo}"
+
+
+class VmHints(NamedTuple):
+    """The prose a hypervisor lends to the messages about starting, unlocking
+    and stopping its VM, filled in as DriverHints is."""
+
     login_fix: str  # what the operator fixes when the box refuses yo's login
     force_stop_command: str  # a hard power-off, to paste
     where_to_look: str  # what the host can show of a boot that went wrong
 
 
-class Driver(Protocol):
-    """The host side of the box: everything that differs between host OSes.
-
-    main() picks one with driver_for() and set_box(), and nothing else asks
-    which OS it runs on. Methods read the machine from box.name, like the rest
-    of yo.
-    """
+class BoxAccess(Protocol):
+    """What this device does for a box, wherever its hypervisor runs: its ssh
+    facts, its master, the agent that signs for it and its registration here.
+    Every box has this; main() picks one with chosen_box() and set_box(), and
+    nothing else asks which OS it runs on. Methods read the machine from
+    box.name, like the rest of yo."""
 
     name: str  # what messages call the driver ("lima: ...")
     instances_dir: str  # instance directories, relative to $HOME
     hints: DriverHints
+    # Whether the box's VM runs on this host. False for a box on another host,
+    # whose own yo runs the commands that act on the VM.
+    hosts_vm: bool
 
     def require_tool(self) -> None: ...  # YoError when the host lacks the tool
-    def op_sock(self) -> str: ...  # the host's 1Password agent socket
+    # The operator's account in the box: the host account, or for a box on
+    # another host the one its address names.
+    def operator(self) -> str: ...
+    def op_sock(self) -> str: ...  # the agent socket yo asks for keys
+    # False when this host has no 1Password of its own and uses a forwarded agent
+    def forwards_op(self) -> bool: ...
     def ssh_facts(self) -> SshFacts: ...  # YoError when the instance does not exist
-    def forward_port(self, guest_port: int) -> int: ...  # the host port forwarded
     # The pid the AWS broker lives with, read without starting anything: a box
     # with no master or agent yet answers None.
     def keepalive_pid(self) -> Optional[int]: ...
+    def exists(self) -> bool: ...  # whether this device has such a box
+    def verify_vm_listener(self, port: int) -> None: ...  # YoError: not the VM's
+    # What of this machine the driver holds and `yo destroy` removes, in the order
+    # to remove it. Only what exists is listed, so a machine with nothing left
+    # gives [].
+    def removals(self) -> List[Removal]: ...
+    # The box's hypervisor, for a command that acts on the VM itself. A box on
+    # another host has none on this device: that is a YoError.
+    def hypervisor(self) -> Hypervisor: ...
+
+
+class Hypervisor(BoxAccess, Protocol):
+    """A box that this host runs: everything that acts on the VM itself, which
+    differs between host OSes (Lima, libvirt)."""
+
+    vm_hints: VmHints
+
+    def forward_port(self, guest_port: int) -> int: ...  # the host port forwarded
     def vm_status(self) -> Optional[VmStatus]: ...  # None: no such instance
     # Why start() will not create the instance, at that size.
     def creation_refusal(self, size: Size) -> Optional[str]: ...
@@ -289,7 +346,6 @@ class Driver(Protocol):
     # The disk ceiling of the instance that exists, in whole GiB, read from the
     # host (YoError when it cannot be read).
     def disk_gib(self) -> int: ...
-    def verify_vm_listener(self, port: int) -> None: ...  # YoError: not the VM's
     # Create the instance at `new_box` from the seed image, stopped.
     def create(self, held: HeldBox, new_box: NewBox) -> None: ...
     # Start the instance (given the memory and CPUs `size` asks for, None: as
@@ -301,16 +357,38 @@ class Driver(Protocol):
     ) -> None: ...
     def stop(self, held: HeldBox) -> None: ...  # YoError when it will not stop
     def force_stop(self, held: HeldBox) -> None: ...  # a hard power-off
-    # What of this machine the driver holds and `yo destroy` removes, in the order
-    # to remove it. Only what exists is listed, so a machine with nothing left
-    # gives [].
-    def removals(self) -> List[Removal]: ...
     # The driver's view, head of `yo status`. A warning line when it could not
     # show it, which the report keeps and the rest of the report follows.
     def show_status(self) -> Optional[str]: ...
     def disk_image(self) -> Optional[Tuple[str, int]]: ...  # label and host KiB
     # Raise the disk's ceiling. The VM must be off, and it stays off.
     def grow_disk(self, held: HeldBox, wanted_gib: int) -> None: ...
+
+
+# ssh's own word for the socket in $SSH_AUTH_SOCK.
+SESSION_AGENT = "SSH_AUTH_SOCK"
+# The variable that is set only inside an ssh session.
+SESSION_CONNECTION = "SSH_CONNECTION"
+
+
+class HostAgent(NamedTuple):
+    """The agent a host's yo asks for keys, decided once per run: its socket,
+    and whether it is the host's own 1Password, whose forward the box gets. A
+    forwarded agent (`own_1password` False) is read for its keys and never
+    passed on."""
+
+    sock: str
+    own_1password: bool
+
+
+def identity_agent(box: BoxAccess) -> str:
+    """The agent ssh's `IdentityAgent` names for a login of `box`: this device's
+    1Password socket, or, on a host without one, ssh's word for the agent
+    forwarded to the session that runs ssh. The word holds no path, so a
+    config written in one session does not go stale when that session ends.
+    yo's own agent calls (the LUKS signature, the operator's key) keep
+    `op_sock()`."""
+    return box.op_sock() if box.forwards_op() else SESSION_AGENT
 
 
 # In the directory of every instance: the lock that makes picking a host

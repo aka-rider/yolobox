@@ -395,9 +395,9 @@ class TestMainPreflight(unittest.TestCase):
         self,
     ):
         for username, said in (
-            ("Bob", "the host account name 'Bob' cannot name"),
+            ("Bob", "the account name 'Bob' cannot name"),
             ("agent", "which is the box's agent account"),
-            ("", "the host account name '' cannot name"),
+            ("", "the account name '' cannot name"),
             ("bob\n", "cannot name"),
         ):
             with self.subTest(username=username):
@@ -1744,7 +1744,7 @@ class TestHelperFailureMessage(unittest.TestCase):
     def message(self, code, stderr=""):
         return yo.helper_failure_message(
             yo.HelperRun(code, stderr, streamed=False),
-            proved_initrd(yo.SshFacts(60022, "op", "/k/user", "none")),
+            proved_initrd(yo.SshFacts(60022, "op", "/k/user", "none", yo.LOOPBACK)),
         )
 
     def test_an_unexpected_failure_shows_the_command_the_helper_named(self):
@@ -2413,7 +2413,7 @@ class TestEnsureForwardsCommand(FakeHome):
         # test says otherwise, so no real listener on the port is read.
         self.banner = "SSH-2.0-OpenSSH_10.6 " + yo.STAGE2_SSH_BANNER_MARK
         patcher = mock.patch.object(
-            yo.unlock, "ssh_banner", side_effect=lambda port: self.banner
+            yo.unlock, "ssh_banner", side_effect=lambda address: self.banner
         )
         self.banner_read = patcher.start()
         self.addCleanup(patcher.stop)
@@ -2429,7 +2429,7 @@ class TestEnsureForwardsCommand(FakeHome):
         self.addCleanup(yo.set_box, driver, yo.DEFAULT_INSTANCE)
         yo.set_box(driver, "other")
         os.makedirs(yo.instance_dir())
-        facts = yo.SshFacts(61234, "op", "/k", "none")
+        facts = yo.SshFacts(61234, "op", "/k", "none", yo.LOOPBACK)
         with mock.patch.object(driver, "ssh_facts", return_value=facts):
             yo.sshconfig.write_ssh_config()
         bin_dir = tempfile.mkdtemp(dir=self.home)
@@ -2455,7 +2455,7 @@ class TestEnsureForwardsCommand(FakeHome):
                 "passphrase; unlock it with: yo -m other up"
             ],
         )
-        self.banner_read.assert_called_once_with(61234)
+        self.banner_read.assert_called_once_with(yo.SshAddress(yo.LOOPBACK, 61234))
 
     def test_a_box_that_does_not_answer_is_one_error_line_and_a_failure(self):
         self.ssh.reachable = False
@@ -3801,7 +3801,7 @@ class FakeBox:
     def next(script):
         return script.pop(0) if len(script) > 1 else script[0]
 
-    def ssh_banner(self, port):
+    def ssh_banner(self, address):
         # yo reads the banner over a real TCP connection to the box's port,
         # which a real box on this machine would answer. The port sends no
         # banner while both logins would find nothing listening; any other

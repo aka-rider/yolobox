@@ -12,10 +12,11 @@ from . import common, proc, ui
 from .config import (
     DEFAULT_INSTANCE,
     ENSURE_FORWARDS_COMMAND,
+    HOST_ONLY_COMMANDS,
     USER_SSH_CONFIG,
     YO_SSH_CONFIG,
 )
-from .driver import Driver, Removal
+from .driver import BoxAccess, Hypervisor, Removal
 
 # sizeof(sockaddr_un.sun_path) per host OS, as sys.platform spells it: a unix
 # socket path of this many bytes or more cannot be bound.
@@ -64,7 +65,7 @@ class Box:
     where its instances live.
     """
 
-    driver: Driver
+    driver: BoxAccess
     name: str
 
     @property
@@ -97,22 +98,36 @@ class Box:
 box: Box
 
 
-def set_box(driver: Driver, name: str) -> None:
+def set_box(driver: BoxAccess, name: str) -> None:
     global box
     box = Box(driver, name)
 
 
-def driver() -> Driver:
-    """The host driver main() chose."""
+def driver() -> BoxAccess:
+    """What this device does for the box main() chose: every box has it."""
     return box.driver
 
 
+def hypervisor() -> Hypervisor:
+    """The hypervisor of the box main() chose, for what acts on the VM itself;
+    an error for a box on another host, which has none on this device."""
+    return box.driver.hypervisor()
+
+
+def yo_prefix() -> str:
+    """`yo`, naming the machine when it is not the default one."""
+    return "yo" if box.name == DEFAULT_INSTANCE else "yo -m %s" % box.name
+
+
 def yo_cmd(*words: str) -> str:
-    """A `yo` command line for a printed remedy, naming the machine when it is
-    not the default one."""
-    if box.name == DEFAULT_INSTANCE:
-        return "yo " + " ".join(words)
-    return "yo -m %s %s" % (box.name, " ".join(words))
+    """A `yo` command line for a printed remedy."""
+    return " ".join((yo_prefix(),) + words)
+
+
+def box_cmd(*words: str) -> str:
+    """A command line for a printed remedy that acts on the box itself, which
+    only the box's host can run."""
+    return " ".join((hint(driver().hints.box_yo),) + words)
 
 
 def recreate_chain() -> str:
@@ -120,19 +135,21 @@ def recreate_chain() -> str:
     `yo destroy --yes`, then `yo bootstrap`, which creates it. It always says
     the disk is lost, so no caller can print it without the warning."""
     return "recreate the box, which deletes everything on it: %s && %s" % (
-        yo_cmd("destroy", "--yes"),
-        yo_cmd("bootstrap"),
+        box_cmd("destroy", "--yes"),
+        box_cmd("bootstrap"),
     )
 
 
 def hint(template: str) -> str:
     """A DriverHints text with this machine's names filled in."""
-    return template.format(name=box.name, vm_name=box.vm_name, dir=box.tilde_dir)
+    return template.format(
+        name=box.name, vm_name=box.vm_name, dir=box.tilde_dir, yo=yo_prefix()
+    )
 
 
 def not_up_hint(what: str, parenthesized: bool = False) -> str:
     """`what` failed, so ask whether the VM is up, and name the command that tells."""
-    status = yo_cmd("status")
+    status = box_cmd("status")
     return "%s — is it up? %s" % (what, "(%s)" % status if parenthesized else status)
 
 
@@ -220,6 +237,12 @@ def known_hosts_path() -> str:
     return os.path.join(instance_dir(), "known_hosts")
 
 
+def operator_pub_path() -> str:
+    """The public half of the operator's key, which ssh offers from the agent
+    (the identity file of every box that logs in with 1Password's key)."""
+    return os.path.join(instance_dir(), "operator.pub")
+
+
 def state_dir() -> str:
     return os.path.join(home(), ".local/state/yolobox")
 
@@ -265,8 +288,14 @@ BOX_LOCK_TAKERS = (
 
 
 def box_lock_holders() -> str:
-    """The commands that may hold this box's lock, as a message names them."""
-    commands = [yo_cmd(*words) for words in BOX_LOCK_TAKERS]
+    """The commands that may hold this box's lock on this device, as a message
+    names them: a box on another host leaves the commands that act on the VM
+    itself to its host."""
+    commands = [
+        yo_cmd(*words)
+        for words in BOX_LOCK_TAKERS
+        if driver().hosts_vm or words[0] not in HOST_ONLY_COMMANDS
+    ]
     commands[-1] += " (which an ssh to the box runs)"
     return "%s or %s" % (", ".join(commands[:-1]), commands[-1])
 

@@ -708,7 +708,9 @@ class TestGuestPath(unittest.TestCase):
             yo.guest_path("/tmp/x")
 
 
-LIMA_FACTS = yo.SshFacts(60022, "user", "/Users/user/.lima/_config/user", "none")
+LIMA_FACTS = yo.SshFacts(
+    60022, "user", "/Users/user/.lima/_config/user", "none", yo.LOOPBACK
+)
 
 
 class TestSshRunArgv(FakeHome):
@@ -2769,7 +2771,9 @@ class TestWriteSshConfig(SshConfigCase):
         self.assertNotIn("StrictHostKeyChecking no", alias)
 
     def test_an_identity_held_by_an_agent_is_named_for_both_names(self):
-        self.facts = yo.SshFacts(61234, "alice", "/h/box/operator.pub", "/h/agent.sock")
+        self.facts = yo.SshFacts(
+            61234, "alice", "/h/box/operator.pub", "/h/agent.sock", yo.LOOPBACK
+        )
         with mock.patch.object(yo.LIMA, "ssh_facts", return_value=self.facts):
             text = self.write()
         self.assertEqual(text.count('  IdentityAgent "/h/agent.sock"\n'), 2)
@@ -2778,7 +2782,9 @@ class TestWriteSshConfig(SshConfigCase):
 
     def test_a_path_with_a_double_quote_cannot_be_written(self):
         with mock.patch.object(
-            yo.LIMA, "ssh_facts", return_value=yo.SshFacts(1, "u", '/k"ey', "none")
+            yo.LIMA,
+            "ssh_facts",
+            return_value=yo.SshFacts(1, "u", '/k"ey', "none", yo.LOOPBACK),
         ):
             with self.assertRaisesRegex(yo.YoError, "double quote"):
                 yo.sshconfig.write_ssh_config()
@@ -2979,7 +2985,7 @@ class TestHostKeyPinning(SshConfigCase):
         # ssh without a pin to check the new port's answer against.
         self.write()
         before = self.effective(["ssh", "-F", yo.ssh_cfg()])
-        new_facts = yo.SshFacts(61999, *LIMA_FACTS[1:])
+        new_facts = LIMA_FACTS._replace(port=61999)
         with mock.patch.object(yo.LIMA, "ssh_facts", return_value=new_facts):
             self.write()
         after = self.effective(["ssh", "-F", yo.ssh_cfg()])
@@ -3088,7 +3094,7 @@ class TestSshReadsEveryPathUnderAnAwkwardHome(FakeHome):
         with with_home(home):
             os.makedirs(yo.instance_dir())
             identity = os.path.join(home, ".lima", "_config", "user")
-            facts = yo.SshFacts(60022, "user", identity, yo.LIMA.op_sock())
+            facts = yo.SshFacts(60022, "user", identity, yo.LIMA.op_sock(), yo.LOOPBACK)
             with mock.patch.object(yo.LIMA, "ssh_facts", return_value=facts):
                 yo.sshconfig.write_ssh_config()
             forwards = []
@@ -3233,7 +3239,7 @@ class TestEnsureGuestKnownHosts(FakeHome):
     def test_the_fetch_dials_the_port_it_proved(self):
         # yo's ssh config may name another port (written before a port change, or
         # not at all yet); the fetch must reach the listener that was proved.
-        facts = yo.SshFacts(60123, "op", "/k", "none")
+        facts = yo.SshFacts(60123, "op", "/k", "none", yo.LOOPBACK)
         proc = mock.Mock(
             returncode=0, stdout="ssh-ed25519 AAAAC3abc== root@yolobox\n", stderr=""
         )
@@ -4211,8 +4217,9 @@ class TestLimaDestroy(FakeHome):
         super().setUp()
         self.listed = [yo.box.name]
         self.list_code = 0
-        self.agent_master = False
-        self.agent_master_survives_exit = False
+        # Which of yo's two ssh masters run, by their control socket's name.
+        self.masters = set()
+        self.masters_that_survive_exit = set()
         self.delete_code = 0
         # The box has yo's ssh config, as any box with a master of yo's does.
         os.makedirs(yo.instance_dir(), exist_ok=True)
@@ -4238,12 +4245,20 @@ class TestLimaDestroy(FakeHome):
         elif argv[0] == "ssh" and "check" in argv:
             code, stderr = (
                 (0, b"Master running (pid=4242)\r\n")
-                if self.agent_master
+                if self.master_of(argv) in self.masters
                 else (255, b"Control socket connect(x): No such file or directory\r\n")
             )
         elif argv[0] == "ssh" and "exit" in argv:
-            self.agent_master = self.agent_master_survives_exit
+            if self.master_of(argv) not in self.masters_that_survive_exit:
+                self.masters.discard(self.master_of(argv))
         return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    @staticmethod
+    def master_of(argv):
+        """The role whose control socket an `ssh -O` names."""
+        (control,) = (word for word in argv if word.startswith("ControlPath="))
+        operator_socket = os.path.basename(yo.state.operator_control_path())
+        return "operator" if operator_socket in control else "agent"
 
     def destroy(self, yes):
         yo.cmd_destroy(argparse.Namespace(yes=yes))
@@ -4269,15 +4284,19 @@ class TestLimaDestroy(FakeHome):
         ):
             self.destroy(yes=True)
 
-    def test_the_agents_ssh_master_quits_before_its_socket_directory_is_deleted(self):
-        self.agent_master = True
-        self.destroy(yes=False)
-        self.assertEqual(self.deletes(), [])
-        self.assertIn("close the agent's ssh master", "\n".join(self.lines))
-        self.destroy(yes=True)
-        self.assertFalse(self.agent_master)
-        exit_at = next(i for i, call in enumerate(self.calls) if "exit" in call)
-        self.assertLess(exit_at, self.calls.index(self.deletes()[0]))
+    def test_each_ssh_master_of_yo_quits_before_its_socket_directory_is_deleted(self):
+        for role in ("agent", "operator"):
+            with self.subTest(role=role):
+                self.calls.clear()
+                self.lines.clear()
+                self.masters = {role}
+                self.destroy(yes=False)
+                self.assertEqual(self.deletes(), [])
+                self.assertIn("close the %s's ssh master" % role, "\n".join(self.lines))
+                self.destroy(yes=True)
+                self.assertEqual(self.masters, set())
+                exit_at = next(i for i, call in enumerate(self.calls) if "exit" in call)
+                self.assertLess(exit_at, self.calls.index(self.deletes()[0]))
 
     def test_the_boxs_broker_stops_before_its_directory_is_deleted(self):
         # A broker that ends with the hostagent would unlink its sockets in
@@ -4302,12 +4321,16 @@ class TestLimaDestroy(FakeHome):
             self.calls.index(self.deletes()[0]),
         )
 
-    def test_an_agent_master_that_will_not_quit_stops_the_run(self):
-        self.agent_master = True
-        self.agent_master_survives_exit = True
-        with self.assertRaisesRegex(yo.YoError, "agent ssh master is still running"):
-            self.destroy(yes=True)
-        self.assertEqual(self.deletes(), [])
+    def test_a_master_that_will_not_quit_stops_the_run(self):
+        for role in ("agent", "operator"):
+            with self.subTest(role=role):
+                self.masters = {role}
+                self.masters_that_survive_exit = {role}
+                with self.assertRaisesRegex(
+                    yo.YoError, "%s ssh master is still running" % role
+                ):
+                    self.destroy(yes=True)
+                self.assertEqual(self.deletes(), [])
 
     def test_without_yes_nothing_is_deleted(self):
         self.destroy(yes=False)
@@ -5015,7 +5038,7 @@ class TestStatusWithVmDown(unittest.TestCase):
             ),
             mock.patch.object(yo.sshx, "ssh_run", ssh_run),
             # The port sends no banner: nothing listens.
-            mock.patch.object(yo.unlock, "ssh_banner", lambda port: ""),
+            mock.patch.object(yo.unlock, "ssh_banner", lambda address: ""),
             mock.patch.object(yo.shutil, "which", lambda name: None),
         ):
             with self.assertRaises(yo.YoError) as caught:
@@ -5049,7 +5072,7 @@ class TestStatusLooksInsideAnInitrdOnlyUnderTheBoxLock(FakeHome):
             mock.patch.object(yo.LIMA, "disk_image", return_value=None),
             mock.patch.object(yo.LIMA, "ssh_port", return_value=60022),
             mock.patch.object(yo.proc, "run", run),
-            mock.patch.object(yo.unlock, "ssh_banner", lambda port: banner),
+            mock.patch.object(yo.unlock, "ssh_banner", lambda address: banner),
             hostagent_holds_the_port(),
             mock.patch.object(yo.shutil, "which", lambda name: None),
             self.assertRaises(yo.YoError) as caught,
@@ -5136,7 +5159,9 @@ class TestBootStageNeverOffersStage2ARoot(unittest.TestCase):
 
         with (
             mock.patch.object(
-                yo.LIMA, "ssh_facts", return_value=yo.SshFacts(port, "op", "/k", "none")
+                yo.LIMA,
+                "ssh_facts",
+                return_value=yo.SshFacts(port, "op", "/k", "none", yo.LOOPBACK),
             ),
             # The test's port is whatever the OS gave, maybe in Lima's mirrored range.
             mock.patch.object(yo.LIMA, "verify_vm_listener"),
@@ -5220,6 +5245,7 @@ class TestWaitForOperatorRetriesEveryShapeUntilTheDeadline(unittest.TestCase):
         driver = mock.Mock()
         driver.vm_status.return_value = status
         driver.hints = yo.LIMA.hints
+        driver.vm_hints = yo.LIMA.vm_hints
         box = mock.Mock()
         box.name = "e2e1"
 
@@ -5231,6 +5257,7 @@ class TestWaitForOperatorRetriesEveryShapeUntilTheDeadline(unittest.TestCase):
             mock.patch.object(yo.release, "host_user", return_value="op"),
             mock.patch.object(yo.unlock, "probe_operator", probe),
             mock.patch.object(yo.state, "driver", return_value=driver),
+            mock.patch.object(yo.state, "hypervisor", return_value=driver),
             mock.patch.object(yo.state, "box", box),
             mock.patch.object(yo.state, "yo_cmd", lambda *a: "yo -m e2e1 status"),
             clock,
@@ -5306,6 +5333,8 @@ class TestUnlockDiskSendsThePassphraseOnlyToTheInitrd(unittest.TestCase):
         self.derived = 0
         driver = mock.Mock()
         driver.vm_status.return_value = yo.VmStatus(yo.VmState.RUNNING, "Running")
+        driver.hints = yo.LIMA.hints
+        driver.vm_hints = yo.LIMA.vm_hints
 
         def passphrase():
             self.derived += 1
@@ -5315,12 +5344,12 @@ class TestUnlockDiskSendsThePassphraseOnlyToTheInitrd(unittest.TestCase):
             helper_calls.append(source())
             return next(helper_runs)
 
-        gate = proved_initrd(yo.SshFacts(60022, "op", "/k/user", "none"))
+        gate = proved_initrd(yo.SshFacts(60022, "op", "/k/user", "none", yo.LOOPBACK))
         with (
             mock.patch.object(
                 yo.unlock,
                 "endpoint_kind",
-                lambda port: yo.unlock.Banner(next(kinds), "SSH-2.0-x"),
+                lambda address: yo.unlock.Banner(next(kinds), "SSH-2.0-x"),
             ),
             # The gate reads the banner again; these rounds are about the first read.
             mock.patch.object(yo.unlock, "initrd_endpoint", lambda held: gate),
@@ -5331,6 +5360,7 @@ class TestUnlockDiskSendsThePassphraseOnlyToTheInitrd(unittest.TestCase):
             ),
             mock.patch.object(yo.unlock, "run_initrd_helper", helper),
             mock.patch.object(yo.state, "driver", return_value=driver),
+            mock.patch.object(yo.state, "hypervisor", return_value=driver),
             mock.patch.object(yo.state, "box", mock.Mock(name="box")),
             mock.patch.object(yo.ui, "err"),
             mock.patch.object(yo.time, "sleep"),
@@ -5505,7 +5535,7 @@ class TestSshBannerReadsTheWholeLine(unittest.TestCase):
             "create_connection",
             lambda address, timeout: self.Client(client, received),
         ):
-            return yo.unlock.ssh_banner(1)
+            return yo.unlock.ssh_banner(yo.SshAddress(yo.LOOPBACK, 1))
 
     def test_a_line_sent_in_two_segments_is_read_whole(self):
         mark = yo.STAGE2_SSH_BANNER_MARK.encode()
@@ -5538,7 +5568,7 @@ class TestSshBannerTellsNothingListeningFromAHostFailure(unittest.TestCase):
         with mock.patch.object(
             yo.unlock.socket, "create_connection", side_effect=failure
         ):
-            return yo.unlock.endpoint_kind(60022)
+            return yo.unlock.endpoint_kind(yo.SshAddress(yo.LOOPBACK, 60022))
 
     def test_a_port_that_sends_no_line_is_no_banner_naming_what_came_instead(self):
         for failure, said in (

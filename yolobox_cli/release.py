@@ -37,7 +37,7 @@ def version_drift(host: str, guest: str) -> Optional[str]:
         return "yo: the box was built by %s and this yo is %s — run %s" % (
             guest,
             host,
-            state.yo_cmd("bootstrap"),
+            state.box_cmd("bootstrap"),
         )
     return None
 
@@ -53,7 +53,7 @@ def flake_ref(version: Optional[str]) -> str:
                 "or a flake ref such as github:you/yolobox/branch)"
                 % (
                     config.YO_VERSION,
-                    state.yo_cmd("bootstrap", "--version", "my-branch"),
+                    state.box_cmd("bootstrap", "--version", "my-branch"),
                 )
             )
         return own

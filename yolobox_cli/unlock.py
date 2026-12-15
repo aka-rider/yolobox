@@ -16,14 +16,13 @@ from typing import Callable, List, NamedTuple, Optional, Union
 from . import proc, release, sshconfig, sshx, state, ui
 from .config import (
     FACTS,
-    LOOPBACK,
     LUKS_DEVICE,
     LUKS_KEY_ITEM,
     SSH_UNREACHABLE,
     INITRD_SSH_BANNER_MARK,
     STAGE2_SSH_BANNER_MARK,
 )
-from .driver import SshFacts, VmState, VmStatus
+from .driver import SshAddress, SshFacts, VmState, VmStatus
 from .ui import YoError
 
 
@@ -101,12 +100,12 @@ def ssh_attempt(argv: List[str], user: str) -> SshAttempt:
 
 
 def unpinned_argv(remote: str, facts: SshFacts, user: str) -> List[str]:
-    """ssh to the box's port that pins nothing, for operator_argv() and
+    """ssh to the box's host and port that pins nothing, for operator_argv() and
     root_argv() alone.
 
     Before the disk is unlocked only the initrd's sshd answers, with a host key
     it generated this boot, so nothing can be pinned and whoever holds the
-    loopback port gets the session: the driver's verify_vm_listener()
+    address gets the session: the driver's verify_vm_listener()
     proves it the VM's before every root login. No pinned role may be used
     here: accept-new would write the initrd's key into known_hosts, and every
     stage-2 connection after it would be refused."""
@@ -127,7 +126,7 @@ def unpinned_argv(remote: str, facts: SshFacts, user: str) -> List[str]:
         )
         + sshconfig.ssh_opt("LogLevel", "ERROR")
         + sshconfig.FIRST_CONTACT_OPTS
-        + [LOOPBACK, remote]
+        + [facts.host, remote]
     )
 
 
@@ -143,7 +142,7 @@ def probe_operator(endpoint: SshFacts) -> SshAttempt:
 
 
 class Endpoint(enum.Enum):
-    """Which sshd the box's port offers, read from its banner before any login.
+    """Which sshd the box's address offers, read from its banner before any login.
 
     The one classifier every login as root, and every passphrase, is gated on:
     both go only to an INITRD, whose banner carries its own word. Root is an
@@ -177,11 +176,10 @@ class NoBanner(Exception):
 SSH_IDENTIFICATION_RE = re.compile(r"SSH-2\.0-\S+(?: .*)?")
 
 
-def endpoint_kind(port: int) -> Banner:
-    """Which sshd answers on the box's port of the host's loopback, read off
-    its banner."""
+def endpoint_kind(address: SshAddress) -> Banner:
+    """Which sshd answers at the box's address, read off its banner."""
     try:
-        line = ssh_banner(port)
+        line = ssh_banner(address)
     except NoBanner as absent:
         return Banner(Endpoint.NONE, str(absent))
     return Banner(banner_kind(line), line)
@@ -205,15 +203,15 @@ def waiting_in_initrd() -> str:
     return "%s is in its initrd, waiting for the passphrase" % state.box.name
 
 
-def unknown_banner_error(banner: Banner) -> YoError:
+def unknown_banner_error(banner: Banner, address: SshAddress) -> YoError:
     return YoError(
-        "the port of %s, 127.0.0.1:%d, answers %s, which is no ssh identification: "
+        "the port of %s, %s, answers %s, which is no ssh identification: "
         "something else holds it — %s"
         % (
             state.box.name,
-            state.driver().ssh_facts().port,
+            address.hostport,
             ui.shown(banner.said),
-            state.hint(state.driver().hints.where_to_look),
+            state.hint(state.hypervisor().vm_hints.where_to_look),
         )
     )
 
@@ -240,7 +238,7 @@ def initrd_endpoint(held: state.HeldBox) -> Union[InitrdEndpoint, Banner]:
     was read. The facts are read once, so the listener checked is the one ssh
     then dials."""
     facts = sshx.proved_ssh_facts()
-    banner = endpoint_kind(facts.port)
+    banner = endpoint_kind(facts.address)
     if banner.kind is Endpoint.INITRD:
         return InitrdEndpoint(INITRD_ENDPOINT_KEY, facts)
     return banner
@@ -267,7 +265,7 @@ def root_argv(remote: str, initrd: InitrdEndpoint) -> List[str]:
 
 
 class BootStage(enum.Enum):
-    """Which sshd, if any, answers on the box's port."""
+    """Which sshd, if any, answers at the box's address."""
 
     STAGE2 = "stage2"  # the disk is unlocked and the operator can log in
     INITRD = "initrd"  # locked: waiting in the initrd for the passphrase
@@ -287,12 +285,12 @@ class Stage(NamedTuple):
     said: str
 
 
-def ssh_banner(port: int) -> str:
-    """The identification line the sshd on the box's port sends before any
+def ssh_banner(address: SshAddress) -> str:
+    """The identification line the sshd at the box's address sends before any
     login. Reading it authenticates as nobody. NoBanner names what came
     instead of a line: a refused or reset connection, silence until the
     deadline, or a close."""
-    host = LOOPBACK
+    host, port = address
     timeout = sshconfig.SSH_CONNECT_TIMEOUT_SECONDS
     deadline = time.monotonic() + timeout
     banner = b""
@@ -335,7 +333,7 @@ def boot_stage(held: state.HeldBox) -> Stage:
     ssh against the initrd's per-boot host key would print REMOTE HOST
     IDENTIFICATION HAS CHANGED."""
     endpoint = state.driver().ssh_facts()
-    banner = endpoint_kind(endpoint.port)
+    banner = endpoint_kind(endpoint.address)
     if banner.kind is Endpoint.INITRD:
         gate = initrd_endpoint(held)
         if isinstance(gate, InitrdEndpoint):
@@ -353,7 +351,7 @@ def operator_stage(endpoint: SshFacts, banner: Banner) -> Stage:
     if banner.kind is Endpoint.NONE:
         return Stage(BootStage.NONE, banner.said)
     if banner.kind is Endpoint.UNKNOWN:
-        raise unknown_banner_error(banner)
+        raise unknown_banner_error(banner, endpoint.address)
     operator = probe_operator(endpoint)
     if operator.outcome is SshOutcome.ANSWERED:
         return Stage(BootStage.STAGE2, "")
@@ -397,14 +395,14 @@ def unknown_stage_message(stage: Stage) -> str:
     boot, and another yo may already have delivered the passphrase, so the
     initrd may be encrypting the disk."""
     return (
-        "the initrd's sshd answers on 127.0.0.1:%d and refused root's key%s, so yo "
+        "the initrd's sshd answers on %s and refused root's key%s, so yo "
         "cannot tell whether %s waits for its passphrase or is encrypting its disk. "
         "Fix the login (%s), then run the command again"
         % (
-            state.driver().ssh_facts().port,
+            state.driver().ssh_facts().address.hostport,
             stage_said(stage),
             state.box.name,
-            state.driver().hints.login_fix,
+            state.hypervisor().vm_hints.login_fix,
         )
     )
 
@@ -528,8 +526,8 @@ def helper_failure_message(attempt: HelperRun, initrd: InitrdEndpoint) -> str:
             )
         )
     if code == SSH_UNREACHABLE:
-        return stderr or "ssh to 127.0.0.1:%d failed with exit %d and no message" % (
-            state.driver().ssh_facts().port,
+        return stderr or "ssh to %s failed with exit %d and no message" % (
+            initrd.facts.address.hostport,
             code,
         )
     if code == HELPER_EXIT_ENCRYPT_FAILED:
@@ -575,14 +573,14 @@ def vm_lost_error(status: Optional[VmStatus], waiting_for: str) -> YoError:
             state.box.name,
             status.word if status is not None else "not listed",
             waiting_for,
-            state.hint(state.driver().hints.where_to_look),
+            state.hint(state.hypervisor().vm_hints.where_to_look),
         )
     )
 
 
 def vm_is_running() -> Optional[VmStatus]:
     """The VM's status, when it is Running; else the error a wait ends with is the caller's."""
-    status = state.driver().vm_status()
+    status = state.hypervisor().vm_status()
     return status if status is not None and status.state is VmState.RUNNING else None
 
 
@@ -595,7 +593,7 @@ class Round(NamedTuple):
 
 
 def where_to_look() -> str:
-    return state.hint(state.driver().hints.where_to_look)
+    return state.hint(state.hypervisor().vm_hints.where_to_look)
 
 
 def ssh_round(what: str, attempt: SshAttempt, way_if_refused: str) -> Round:
@@ -618,7 +616,7 @@ def operator_round(kind: Endpoint, attempt: SshAttempt) -> Round:
         return ssh_round(
             "its stage-2 sshd sent its banner and was asked for the operator",
             attempt,
-            "fix %s" % state.driver().hints.login_fix,
+            "fix %s" % state.hypervisor().vm_hints.login_fix,
         )
     # The seed image's stage 2 admits the operator once cidata wrote the key.
     return ssh_round(
@@ -634,12 +632,12 @@ def initrd_timeout_error(last: Round) -> YoError:
     """The deadline of unlock_disk, quoting its last round."""
     return YoError(
         "%s did not let the operator in within %d s of %s reporting it Running; "
-        "the last attempt on 127.0.0.1:%d: %s — %s"
+        "the last attempt on %s: %s — %s"
         % (
             state.box.name,
             INITRD_WAIT_SECONDS,
             state.driver().name,
-            state.driver().ssh_facts().port,
+            state.driver().ssh_facts().address.hostport,
             last.what,
             last.way,
         )
@@ -667,9 +665,9 @@ def unlock_disk(held: state.HeldBox, passphrase: Callable[[], bytes]) -> None:
         # initrd's banner; any other sshd is asked for the operator and nothing
         # else, so neither a stage 2 nor the seed image ever sees root.
         endpoint = state.driver().ssh_facts()
-        banner = endpoint_kind(endpoint.port)
+        banner = endpoint_kind(endpoint.address)
         if banner.kind is Endpoint.UNKNOWN:
-            raise unknown_banner_error(banner)
+            raise unknown_banner_error(banner, endpoint.address)
         if banner.kind is Endpoint.NONE:
             last = Round(banner.said or "no ssh banner", where_to_look())
         elif banner.kind is not Endpoint.INITRD:
@@ -708,13 +706,13 @@ def unlock_disk(held: state.HeldBox, passphrase: Callable[[], bytes]) -> None:
                         attempt.stderr,
                     ),
                     "if %s is in its initrd, reading the key from cidata failed; "
-                    "fix %s" % (state.box.name, state.driver().hints.login_fix),
+                    "fix %s" % (state.box.name, state.hypervisor().vm_hints.login_fix),
                 )
 
         status = vm_is_running()
         if status is None:
             raise vm_lost_error(
-                state.driver().vm_status(), "its initrd to take the disk passphrase"
+                state.hypervisor().vm_status(), "its initrd to take the disk passphrase"
             )
         if time.monotonic() > deadline:
             raise initrd_timeout_error(last)
@@ -739,7 +737,7 @@ def wait_for_operator() -> None:
         # crash) also fails a probe in shapes of its own, a keepalive timeout.
         if vm_is_running() is None:
             raise vm_lost_error(
-                state.driver().vm_status(), "its sshd to accept the operator"
+                state.hypervisor().vm_status(), "its sshd to accept the operator"
             )
         if time.monotonic() > deadline:
             raise YoError(
@@ -750,7 +748,7 @@ def wait_for_operator() -> None:
                     OPERATOR_WAIT_SECONDS,
                     outcome.value,
                     proc.said_suffix(ui.quoted_block(stderr)),
-                    state.yo_cmd("status"),
+                    state.box_cmd("status"),
                 )
             )
         time.sleep(OPERATOR_POLL_SECONDS)

@@ -146,4 +146,4 @@ def cmd_aws_check(args: argparse.Namespace) -> None:
 
 
 def cmd_port(args: argparse.Namespace) -> None:
-    ui.out("%s:%d" % (LOOPBACK, state.driver().forward_port(args.guest_port)))
+    ui.out("%s:%d" % (LOOPBACK, state.hypervisor().forward_port(args.guest_port)))

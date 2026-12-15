@@ -14,6 +14,7 @@ from . import (
     guest,
     proc,
     release,
+    remote,
     sshconfig,
     sshx,
     state,
@@ -24,7 +25,7 @@ from .config import LUKS_DEVICE, LUKS_MAPPER
 from .driver import NO_SIZE, NewBox, Removal, Size, StopRefused, VmState, VmStatus
 from .sshx import AGENT, OPERATOR
 from .ui import Report, YoError
-from .unlock import BootStage
+from .unlock import BootStage, Endpoint
 
 
 # The fullest the root may be for the first boot to encrypt it in place.
@@ -43,7 +44,7 @@ def preflight(
     creation gets: exactly one of the two is None. `judge_memory` says whether
     a start of a box that is off is judged against the host's free memory, at
     the memory it starts with; `command` is the one a refusal tells to run again."""
-    driver = state.driver()
+    driver = state.hypervisor()
     status = driver.vm_status()
     if status is None:
         refuse(driver.creation_refusal(size))
@@ -70,7 +71,7 @@ def refuse(refusal: Optional[str]) -> None:
 
 
 def refuse_start() -> None:
-    refuse(state.driver().start_refusal())
+    refuse(state.hypervisor().start_refusal())
 
 
 def started_box_refusal(status: VmStatus, size: Size, command: str) -> str:
@@ -79,10 +80,10 @@ def started_box_refusal(status: VmStatus, size: Size, command: str) -> str:
     remedy, which names the command refused and, from the driver's own refusal
     of `yo down` for the state, the way out: `yo down` itself only when it can
     stop the box from there, never a command that would loop."""
-    again = state.yo_cmd(command, *size.flags())
-    stuck = state.driver().stop_refusal(status.word)
+    again = state.box_cmd(command, *size.flags())
+    stuck = state.hypervisor().stop_refusal(status.word)
     way = (
-        "stop it and start it at that size: %s && %s" % (state.yo_cmd("down"), again)
+        "stop it and start it at that size: %s && %s" % (state.box_cmd("down"), again)
         if stuck is None
         else "%s. Once it is stopped, start it at that size: %s" % (stuck, again)
     )
@@ -156,8 +157,8 @@ def power_up(
     that can refuse runs before the first step that changes the box."""
     status, new_box = preflight(size, judge_memory, command)
     if new_box is not None:
-        state.driver().create(held, new_box)
-        state.driver().start(held, passphrase)
+        state.hypervisor().create(held, new_box)
+        state.hypervisor().start(held, passphrase)
     elif status.state is not VmState.RUNNING:
         # A box that exists may be encrypted, and its initrd asks for the
         # passphrase only after the start: a 1Password that cannot give the
@@ -165,19 +166,19 @@ def power_up(
         passphrase.require_key()
         # The memory and CPUs asked are part of this start: one definition
         # (libvirt) or one edit (Lima), made just before the box starts.
-        state.driver().start(held, passphrase, size)
+        state.hypervisor().start(held, passphrase, size)
     else:
         stage = unlock.boot_stage(held)
         if stage.kind is BootStage.UNKNOWN:
             raise YoError(unlock.unknown_stage_message(stage))
         if stage.kind is BootStage.NONE:
             raise YoError(
-                "%s is Running but yo cannot reach it on 127.0.0.1:%d%s — %s"
+                "%s is Running but yo cannot reach it on %s%s — %s"
                 % (
                     state.box.name,
-                    state.driver().ssh_facts().port,
+                    state.driver().ssh_facts().address.hostport,
                     unlock.stage_said(stage),
-                    state.hint(state.driver().hints.where_to_look),
+                    state.hint(state.hypervisor().vm_hints.where_to_look),
                 )
             )
         if stage.kind is BootStage.INITRD:
@@ -231,7 +232,7 @@ def in_place_encryption_warning() -> str:
         "and the first minutes, an offline filesystem shrink, must not be interrupted: "
         'do not stop the VM or the host until %s reports "unlocked". '
         "%s first shrinks the work."
-        % (LUKS_DEVICE, state.yo_cmd("up"), state.yo_cmd("gc", "--deep", "--yes"))
+        % (LUKS_DEVICE, state.box_cmd("up"), state.yo_cmd("gc", "--deep", "--yes"))
     )
 
 
@@ -250,7 +251,7 @@ class DiskGrowth(NamedTuple):
 def existing_disk_growth(wanted: int) -> DiskGrowth:
     """The growth of the disk of the box that exists to `wanted` GiB, read once,
     before anything is spent on the box: a smaller disk is refused here."""
-    current = state.driver().disk_gib()
+    current = state.hypervisor().disk_gib()
     refuse_shrink(wanted, current)
     return DiskGrowth(wanted, current)
 
@@ -260,7 +261,7 @@ def disk_growth(wanted: Optional[int]) -> Optional[DiskGrowth]:
     a box that does not exist, which is created at the disk. The disk the box has
     is a growth too: it runs the root's growth again, which a run that failed
     after the volume grew needs."""
-    if wanted is None or state.driver().vm_status() is None:
+    if wanted is None or state.hypervisor().vm_status() is None:
         return None
     return existing_disk_growth(wanted)
 
@@ -274,6 +275,19 @@ def cmd_up(args: argparse.Namespace) -> None:
             vm_up(held, size=size)
         else:
             grow_disk(held, growth, size)
+    say_forwarded_agent_served()
+
+
+def say_forwarded_agent_served() -> None:
+    """The end of a command that unlocked the box: a host without 1Password
+    unlocked it with the agent forwarded to its ssh session, and declares no
+    1Password forward from this host."""
+    if not state.driver().forwards_op():
+        ui.err(
+            "yo: this host has no 1Password: the agent forwarded to this ssh "
+            "session (%s) unlocked the box and logged in, and no 1Password "
+            "forward is declared from this host" % state.driver().op_sock()
+        )
 
 
 def initrd_down_refusal(initrd: unlock.InitrdEndpoint) -> str:
@@ -287,10 +301,10 @@ def initrd_down_refusal(initrd: unlock.InitrdEndpoint) -> str:
         "boot), power it off with: %s"
         % (
             state.box.name,
-            state.yo_cmd("up"),
-            state.yo_cmd("down"),
+            state.box_cmd("up"),
+            state.box_cmd("down"),
             unlock.initrd_root_ssh_command("journalctl -b", initrd),
-            state.hint(state.driver().hints.force_stop_command),
+            state.hint(state.hypervisor().vm_hints.force_stop_command),
         )
     )
 
@@ -311,7 +325,7 @@ def cmd_down(args: argparse.Namespace) -> None:
     except common.LockBusy:
         raise box_busy_refusal(
             "Not stopping it: an up's answer may start the in-place encryption.",
-            state.yo_cmd("down"),
+            state.box_cmd("down"),
         )
 
 
@@ -324,7 +338,7 @@ def stop_box(held: state.HeldBox) -> None:
         # 1Password is the usual cause.
         raise YoError("not stopping it: %s" % unlock.unknown_stage_message(stage))
     if stage.kind is not BootStage.INITRD:
-        state.driver().stop(held)
+        state.hypervisor().stop(held)
         return
     # A box parked in its initrd has no ACPI handler, so a polite shutdown would
     # only wait out the stop timeout, and a forced one is safe only while nothing
@@ -340,16 +354,20 @@ def stop_box(held: state.HeldBox) -> None:
         "%s is waiting in its initrd for the passphrase, which cannot shut down; "
         "powering it off" % state.box.name
     )
-    state.driver().force_stop(held)
+    state.hypervisor().force_stop(held)
 
 
 def destruction_steps() -> List[Removal]:
     """Every piece of this machine that exists now, in the order to remove it.
-    The broker goes before the driver's pieces: it lives in the instance
-    directory, and one that ends with its box's keepalive process unlinks
-    its sockets while that directory is being deleted."""
+    Both ssh masters close first, since their sockets live in the instance
+    directory, and the broker goes before the master it watches: one that ends
+    with its box's keepalive process unlinks its sockets while that directory
+    is being deleted."""
     steps = (
-        sshx.agent_master_removals() + aws.broker_removals() + state.driver().removals()
+        sshx.master_removals(AGENT)
+        + aws.broker_removals()
+        + sshx.master_removals(OPERATOR)
+        + state.driver().removals()
     )
     herdr = forwards.herdr_binary()
     if herdr is not None:
@@ -381,8 +399,11 @@ def list_destruction() -> None:
     for step in steps:
         ui.out("  - %s" % step.what)
     ui.out(
-        "Everything on %s is lost. Run %s to do it."
-        % (state.box.name, state.yo_cmd("destroy", "--yes"))
+        "%s Run %s to do it."
+        % (
+            state.hint(state.driver().hints.destroy_effect),
+            state.yo_cmd("destroy", "--yes"),
+        )
     )
 
 
@@ -401,6 +422,7 @@ def cmd_bootstrap(args: argparse.Namespace) -> None:
     # must not stop the box mid-rebuild or between its stop and its start.
     with state.box_lock(wait=True) as held:
         bootstrap(held, args)
+    say_forwarded_agent_served()
 
 
 def bootstrap(held: state.HeldBox, args: argparse.Namespace) -> None:
@@ -463,13 +485,13 @@ def bootstrap(held: state.HeldBox, args: argparse.Namespace) -> None:
                 "and the 1Password/AWS forwards did not run.",
                 "It runs stage 2 (nixos-rebuild just ran in it), so a hard power-off",
                 "cuts no disk encryption: %s"
-                % state.hint(state.driver().hints.force_stop_command),
+                % state.hint(state.hypervisor().vm_hints.force_stop_command),
                 "Then re-run %s: it boots the new generation, sees the two agree, "
-                "and finishes." % state.yo_cmd("bootstrap"),
+                "and finishes." % state.box_cmd("bootstrap"),
             )
 
         try:
-            state.driver().stop(held)
+            state.hypervisor().stop(held)
         except StopRefused as e:
             raise stop_aborted(e.reason)
         except YoError as e:
@@ -492,13 +514,82 @@ def bootstrap(held: state.HeldBox, args: argparse.Namespace) -> None:
         # come last, as they do without a disk.
         grow_disk(held, growth, passphrase=passphrase, run_services=False)
 
+    register_box(held)
+
+
+def register_box(held: state.HeldBox) -> List[str]:
+    """The host side of a box that is up and bootstrapped, which `yo bootstrap`
+    ends with and `yo up` on a box of another host is: its ssh config and pin,
+    its herdr machine, then its master, forwards and services. The pin's lines."""
     include_present = sshconfig.ensure_ssh_config_include(refuse=False)
-    guest.ensure_guest_known_hosts()
+    pin = guest.ensure_guest_known_hosts()
     forwards.ensure_herdr_machine(held, include_present)
 
     sshx.require_agent_account()
     sshx.operator_master()
     forwards.vm_services()
+    return pin
+
+
+def require_answering_box() -> None:
+    """Refuse the attach to a box of another host before anything changes, unless
+    a yolobox's sshd answers at its address: the banner says, as it does before
+    every login yo makes. A box on another host is always bootstrapped, and
+    only a bootstrapped box's sshd carries the stage-2 mark, to every client."""
+    facts = state.driver().ssh_facts()
+    banner = unlock.endpoint_kind(facts.address)
+    if banner.kind is Endpoint.STAGE2:
+        return
+    if banner.kind is Endpoint.UNMARKED:
+        raise remote.not_a_box(facts, ui.shown(banner.said))
+    if banner.kind is Endpoint.INITRD:
+        raise remote.not_answering(facts, "its initrd answers")
+    raise remote.not_answering(facts, ui.shown(banner.said))
+
+
+def cmd_attach(address: remote.Address, args: argparse.Namespace) -> None:
+    """`yo up` on a box another host runs: this device attaches to it. It never
+    starts, unlocks or resizes the box, which only its host does. A box this
+    device did not know stays unknown when its attach fails, whatever the
+    error: the removals of `yo destroy` undo what the attach wrote. An
+    interrupt undoes nothing, and the same `yo up` finishes the attach. The
+    first attach pins the host key on first use, so it says each key's
+    fingerprint for the operator to compare with the box's own."""
+    with state.box_lock(wait=True) as held:
+        first = remote.recorded_for(address) is None
+        require_answering_box()
+        try:
+            pin = attach(held, address)
+            notices = guest.fingerprint_notices(pin) if first else []
+        except Exception as refused:
+            if first:
+                undo_first_attach(held, refused)
+            raise
+    for notice in notices:
+        ui.err(notice)
+
+
+def attach(held: state.HeldBox, address: remote.Address) -> List[str]:
+    """The box answered: take the operator's key from the agent, record the box
+    under its name, and register it as the end of `yo bootstrap` does. The
+    lines of the host key pin."""
+    agent.write_operator_pub(state.driver().op_sock())
+    remote.record(address)
+    try:
+        return register_box(held)
+    except sshx.Unreachable as lost:
+        raise remote.not_answering(state.driver().ssh_facts(), ui.last_line(lost.said))
+
+
+def undo_first_attach(held: state.HeldBox, refused: Exception) -> None:
+    """Remove what a refused first attach wrote. An undo that fails is no
+    reason to hide the refusal: the error names both."""
+    try:
+        destroy(held)
+    except YoError as stuck:
+        raise YoError(
+            "%s; and undoing the attach failed: %s" % (refused, stuck.message)
+        ) from refused
 
 
 def cmd_gc(args: argparse.Namespace) -> None:
@@ -526,7 +617,7 @@ def require_encrypted_root() -> None:
     if luks_device_fstype() != DISK_FSTYPE_LUKS:
         raise YoError(
             "%s is not encrypted yet, so there is no mapping to grow — run: %s"
-            % (LUKS_DEVICE, state.yo_cmd("bootstrap"))
+            % (LUKS_DEVICE, state.box_cmd("bootstrap"))
         )
 
 
@@ -590,9 +681,9 @@ def grow_disk(
     # Derived before the stop, so a missing 1Password key leaves the box running.
     key = passphrase()
     if grows:
-        state.driver().stop(held)
+        state.hypervisor().stop(held)
         # The partition grows at the next boot (boot.growPartition).
-        state.driver().grow_disk(held, growth.wanted)
+        state.hypervisor().grow_disk(held, growth.wanted)
         vm_restart(held, passphrase, run_services=run_services)
     try:
         grow_mapping_and_filesystem(key)
@@ -601,7 +692,7 @@ def grow_disk(
         # same command runs again as it is.
         raise YoError(
             "%s\nrun %s to finish"
-            % (failed.message, state.yo_cmd("disk-grow", str(growth.wanted))),
+            % (failed.message, state.box_cmd("disk-grow", str(growth.wanted))),
             failed.code,
         )
     after = guest.guest_root_usage()

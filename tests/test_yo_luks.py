@@ -1,3 +1,4 @@
+import base64
 import os
 import shutil
 import socket
@@ -198,6 +199,7 @@ class FakeAgent(unittest.TestCase):
     """A unix-socket ssh agent serving two keys until tearDown closes it."""
 
     raw_reply = None
+    identities = [(OTHER_BLOB, "github"), (ED25519_BLOB, "yolobox-disk")]
 
     def setUp(self):
         self.requests = []
@@ -238,9 +240,7 @@ class FakeAgent(unittest.TestCase):
         if self.raw_reply is not None:
             conn.sendall(self.raw_reply)
         elif request[0] == yo.SSH_AGENT_REQUEST_IDENTITIES:
-            reply = identities_answer(
-                [(OTHER_BLOB, "github"), (ED25519_BLOB, "yolobox-disk")]
-            )
+            reply = identities_answer(self.identities)
             conn.sendall(yo.ssh_string(reply))
         else:
             blob, _ = yo.read_ssh_string(request, 1)
@@ -401,6 +401,81 @@ class TestSshAgentClientFailures(FakeAgent):
         self.assertIn("approve its prompt", caught.exception.message)
 
 
+class TestOperatorKey(FakeAgent):
+    """The operator's key, read from an agent that serves `identities`."""
+
+    def operator_key(self):
+        return yo.agent.operator_key(self.sock_path)
+
+    def test_the_one_key_with_the_title_is_chosen(self):
+        self.identities = [
+            (OTHER_BLOB, "yolobox-disk"),
+            (ED25519_BLOB, "yolobox-operator"),
+        ]
+        self.assertEqual(self.operator_key(), ED25519_BLOB)
+
+    def test_no_key_with_the_title_is_an_error_naming_it(self):
+        with self.assertRaises(yo.YoError) as caught:
+            self.operator_key()
+        self.assertIn("no key titled yolobox-operator", caught.exception.message)
+
+    def test_two_keys_with_the_title_are_an_error_not_a_guess(self):
+        self.identities = [
+            (ED25519_BLOB, "yolobox-operator"),
+            (OTHER_BLOB, "yolobox-operator"),
+        ]
+        with self.assertRaises(yo.YoError) as caught:
+            self.operator_key()
+        self.assertIn("offers 2 keys titled yolobox-operator", caught.exception.message)
+
+    def test_an_agent_that_refuses_connections_is_not_running_with_the_cause(self):
+        # connect() is refused, as it is when 1Password quits and leaves its
+        # socket file behind.
+        dead = os.path.join(self.dir, "dead.sock")
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(dead)
+        with self.assertRaises(yo.YoError) as caught:
+            yo.agent.operator_key(dead)
+        self.assertTrue(
+            caught.exception.message.startswith(
+                "1Password is not running on this host: nothing serves its SSH agent "
+                "at %s" % dead
+            ),
+            caught.exception.message,
+        )
+        self.assertIn("Connection refused", caught.exception.message)
+
+    def test_an_agent_that_lists_no_key_says_the_one_notice_and_names_the_key(self):
+        self.identities = []
+        with self.assertRaises(yo.YoError) as caught:
+            self.operator_key()
+        self.assertTrue(
+            caught.exception.message.startswith(yo.config.NO_KEY_NOTICE),
+            caught.exception.message,
+        )
+        self.assertIn(self.sock_path, caught.exception.message)
+        self.assertIn(
+            "its yolobox-operator key logs in to the box", caught.exception.message
+        )
+
+    def test_a_missing_agent_socket_is_an_agent_not_running(self):
+        with self.assertRaises(yo.YoError) as caught:
+            yo.agent.operator_key(os.path.join(self.dir, "nothing.sock"))
+        self.assertTrue(
+            caught.exception.message.startswith(
+                "1Password is not running on this host: nothing serves its SSH agent "
+                "at %s" % os.path.join(self.dir, "nothing.sock")
+            ),
+            caught.exception.message,
+        )
+
+    def test_the_public_key_line_carries_the_key_and_the_title_only(self):
+        self.assertEqual(
+            yo.agent.public_key_line(ED25519_BLOB),
+            "ssh-ed25519 %s yolobox-operator" % base64.b64encode(ED25519_BLOB).decode(),
+        )
+
+
 class TestLuksPassphraseWithoutOnePassword(FakeHome):
     def test_no_socket_means_1password_is_not_running(self):
         with self.assertRaises(yo.YoError) as caught:
@@ -451,7 +526,9 @@ class TestClassifyInitrdAttempt(unittest.TestCase):
 class TestJudgeHelperRun(FakeHome):
     def setUp(self):
         super().setUp()
-        self.initrd = proved_initrd(yo.SshFacts(61234, "op", "/k/user", "none"))
+        self.initrd = proved_initrd(
+            yo.SshFacts(61234, "op", "/k/user", "none", yo.LOOPBACK)
+        )
 
     def test_an_ssh_failure_yo_has_no_name_for_is_an_error_shown_in_its_words(self):
         attempt = yo.HelperRun(
@@ -483,7 +560,7 @@ class TestRootLogsInOnlyThroughTheInitrdGate(FakeHome):
     only the initrd's word lets root through."""
 
     INITRD_BANNER = "SSH-2.0-OpenSSH_10.6 %s\r" % yo.INITRD_SSH_BANNER_MARK
-    FACTS = yo.SshFacts(61234, "op", "/k/user", "none")
+    FACTS = yo.SshFacts(61234, "op", "/k/user", "none", yo.LOOPBACK)
 
     def gate(self, banner, listener=None):
         order = []
@@ -493,7 +570,7 @@ class TestRootLogsInOnlyThroughTheInitrdGate(FakeHome):
             if listener is not None:
                 raise listener
 
-        def read(port):
+        def read(address):
             order.append("banner")
             return banner
 
@@ -554,7 +631,7 @@ class TestInitrdAskPending(FakeHome):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         return completed.stdout
 
-    FACTS = yo.SshFacts(61234, "op", "/k/user", "none")
+    FACTS = yo.SshFacts(61234, "op", "/k/user", "none", yo.LOOPBACK)
 
     def pending_after(self, completed, listener=None):
         """initrd_ask_pending on a proved initrd whose probe ends `completed`;
@@ -634,7 +711,7 @@ class TestInitrdAskPending(FakeHome):
 
 
 class TestUnpinnedSshArgv(FakeHome):
-    FACTS = yo.SshFacts(61234, "op", "/k/user", "none")
+    FACTS = yo.SshFacts(61234, "op", "/k/user", "none", yo.LOOPBACK)
 
     def test_dials_the_facts_port_on_loopback_with_their_key(self):
         argv = yo.unlock.operator_argv("true", self.FACTS)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import base64
+import functools
 import hashlib
 import os
 import re
@@ -28,7 +28,6 @@ from . import (
     aws,
     config,
     driver,
-    forwards,
     libvirt_host,
     proc,
     release,
@@ -53,12 +52,15 @@ from .config import (
 from .driver import (
     BoxSize,
     DriverHints,
+    HostAgent,
+    Hypervisor,
     NO_SIZE,
     NewBox,
     Removal,
     Size,
     SshFacts,
     StopRefused,
+    VmHints,
     VmState,
     VmStatus,
 )
@@ -74,8 +76,6 @@ from .ui import YoError
 # libvirt holds of its own definition (DomainFacts). The host's preflight is in
 # libvirt_host.py. Pure helpers first, then the driver, which calls them and
 # virsh by name at call time.
-# The 1Password item whose public key is the operator's login, in cidata.
-OPERATOR_KEY_ITEM = "yolobox-operator"
 # A box's memory and disk when `yo up` is given no --memory or --disk
 # (domain_size); lima/yolobox.yaml has the same. Its CPUs are default_cpus()
 # in driver.py, which vm_up fills into the size.
@@ -235,14 +235,6 @@ def domain_xml(instance: str, facts: DomainFacts, uid: int, gid: int) -> str:
         gid=gid,
         memory_gib=facts.memory_gib,
         cpus=facts.cpus,
-    )
-
-
-def public_key_line(blob: bytes) -> str:
-    return "%s %s %s" % (
-        agent.key_type(blob),
-        base64.b64encode(blob).decode("ascii"),
-        OPERATOR_KEY_ITEM,
     )
 
 
@@ -506,9 +498,10 @@ class LibvirtDriver:
     """Linux: one libvirt domain per machine, on the system connection."""
 
     name = "libvirt"
-    instances_dir = ".local/state/yolobox/instances"
-    hints = DriverHints(
-        keepalive_name="ssh master",
+    instances_dir = config.STATE_INSTANCES_DIR
+    hints = DriverHints(keepalive_name="ssh master")
+    hosts_vm = True
+    vm_hints = VmHints(
         login_fix="1Password running and unlocked, its prompt approved",
         force_stop_command="virsh -c %s destroy {vm_name}" % LIBVIRT_URI,
         # `virsh console` keeps no history and the initrd writes to tty0, which
@@ -523,8 +516,34 @@ class LibvirtDriver:
     def require_tool(self) -> None:
         libvirt_host.check_libvirt_host()
 
-    def op_sock(self) -> str:
+    def operator(self) -> str:
+        return release.host_user()
+
+    def one_password_sock(self) -> str:
         return os.path.join(state.home(), ".1password/agent.sock")
+
+    @functools.cached_property
+    def host_agent(self) -> HostAgent:
+        """The agent this run asks for keys, decided once, as 1Password may quit
+        mid-run: 1Password's when its socket is there, else the one forwarded to
+        this ssh session (`ssh -A host yo up`), else 1Password's path, whose
+        absence the first use reports. A desktop's own agent never stands in:
+        the session's agent counts only inside an ssh session."""
+        one_password = self.one_password_sock()
+        forwarded = os.environ.get(driver.SESSION_AGENT, "")
+        if (
+            os.path.exists(one_password)
+            or not forwarded
+            or not os.environ.get(driver.SESSION_CONNECTION)
+        ):
+            return HostAgent(one_password, own_1password=True)
+        return HostAgent(forwarded, own_1password=False)
+
+    def op_sock(self) -> str:
+        return self.host_agent.sock
+
+    def forwards_op(self) -> bool:
+        return self.host_agent.own_1password
 
     def ssh_facts(self) -> SshFacts:
         # Both accounts log in with the operator's key (the agent account's
@@ -532,9 +551,10 @@ class LibvirtDriver:
         # in the initrd; 1Password's agent holds it, the file is its public half.
         return SshFacts(
             self.ssh_port(),
-            release.host_user(),
-            os.path.join(state.instance_dir(), "operator.pub"),
-            self.op_sock(),
+            self.operator(),
+            state.operator_pub_path(),
+            driver.identity_agent(self),
+            LOOPBACK,
         )
 
     def domain_exists(self) -> bool:
@@ -624,7 +644,7 @@ class LibvirtDriver:
         return host_port
 
     def keepalive_pid(self) -> Optional[int]:
-        return aws.checked_pid(sshx.master_pid(OPERATOR))
+        return aws.operator_master_pid()
 
     def vm_status(self) -> Optional[VmStatus]:
         if not self.domain_exists():
@@ -635,6 +655,12 @@ class LibvirtDriver:
         if domain_state == STATE_OFF:
             return VmStatus(VmState.OFF, domain_state)
         return VmStatus(VmState.OTHER, domain_state)
+
+    def exists(self) -> bool:
+        return self.vm_status() is not None
+
+    def hypervisor(self) -> Hypervisor:
+        return self
 
     def domain_state(self) -> str:
         """virsh's own word for the state: "running", "in shutdown", "shut off"..."""
@@ -738,20 +764,6 @@ class LibvirtDriver:
                     state.yo_cmd("up"),
                 )
             )
-
-    def operator_key(self) -> bytes:
-        sock_path = self.op_sock()
-        identities = agent.ssh_agent_identities(sock_path)
-        # An agent that lists no key at all cannot serve the login now, which
-        # is the shape a locked or half-started 1Password may take; one that
-        # lists others but not this key gets unique_key_titled's own message.
-        # A missing or dead agent never gets here: ssh_agent_identities raises it.
-        if not identities:
-            raise YoError(
-                "%s (the agent at %s; its %s key logs in to the box)"
-                % (forwards.NO_KEY_NOTICE, sock_path, OPERATOR_KEY_ITEM)
-            )
-        return agent.unique_key_titled(identities, OPERATOR_KEY_ITEM)
 
     def volume_exists(self, volume: str) -> bool:
         return volume in volume_names()
@@ -974,17 +986,8 @@ class LibvirtDriver:
     def cidata(self) -> Dict[str, str]:
         """The cidata files, from the operator's key, whose public half is
         written beside the instance first."""
-        public_key = public_key_line(self.operator_key())
-        proc.private_dir(state.instance_dir())
-        # 0600 though it is public: when the agent is gone, ssh tries the
-        # IdentityFile as a private key and warns UNPROTECTED PRIVATE KEY FILE
-        # on any other mode, which misnames the failure.
-        proc.atomic_write(
-            os.path.join(state.instance_dir(), "operator.pub"),
-            public_key + "\n",
-            FILE_MODE_PRIVATE,
-        )
-        return cidata_files(release.host_user(), public_key, state.box.name)
+        public_key = agent.write_operator_pub(self.op_sock())
+        return cidata_files(self.operator(), public_key, state.box.name)
 
     def start_domain(self) -> None:
         """`virsh start`, tried once more when passt could not bind its socket.
@@ -1118,16 +1121,8 @@ class LibvirtDriver:
             )
         return YoError(proc.failed_message("virsh event", code, stderr.strip()))
 
-    def close_master(self, held: state.HeldBox) -> None:
-        sshx.stop_master(
-            OPERATOR,
-            "%s's ssh master is still running after `ssh -O exit`" % state.box.name,
-        )
-
     def removals(self) -> List[Removal]:
         steps: List[Removal] = []
-        if sshx.master_alive(OPERATOR):
-            steps.append(Removal("close the operator's ssh master", self.close_master))
         if self.domain_exists():
             if self.domain_state() != STATE_OFF:
                 steps.append(

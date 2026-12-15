@@ -447,7 +447,8 @@ def exec_process(argv: Sequence[str], env: Optional[Dict[str, str]] = None) -> N
 
 
 def private_dir(path: str) -> None:
-    """The directory, with its parents, readable by the owner alone."""
+    """The directory `path`, readable by the owner alone. Its missing parents are
+    made with the default mode: only `path` itself is private."""
     try:
         os.makedirs(path, mode=0o700, exist_ok=True)
         os.chmod(path, 0o700)

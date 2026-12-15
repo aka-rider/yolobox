@@ -27,11 +27,14 @@ from .driver import (
     NO_SIZE,
     BrokenInstance,
     DriverHints,
+    HostAgent,
+    Hypervisor,
     NewBox,
     Removal,
     Size,
     SshFacts,
     StopRefused,
+    VmHints,
     VmState,
     VmStatus,
 )
@@ -171,7 +174,7 @@ STAT_BLOCK_BYTES = 512
 
 # The host drivers. Everything from here to the libvirt block is the macOS side:
 # what limactl reports and does, behind LimaDriver. Callers outside this block
-# reach it only through state.driver().
+# reach it only through state.driver() and state.hypervisor().
 @dataclass(frozen=True)
 class LimaInfo:
     host_agent_pid: Optional[int]
@@ -498,8 +501,9 @@ class LimaDriver:
 
     name = "lima"
     instances_dir = ".lima"
-    hints = DriverHints(
-        keepalive_name="host agent",
+    hints = DriverHints(keepalive_name="host agent")
+    hosts_vm = True
+    vm_hints = VmHints(
         login_fix="lima's key, ~/%s, unchanged since the box was created"
         % LIMA_USER_KEY,
         force_stop_command="limactl stop --force {name}",
@@ -511,18 +515,33 @@ class LimaDriver:
     def require_tool(self) -> None:
         proc.require_tool("limactl", "brew install lima")
 
-    def op_sock(self) -> str:
-        return os.path.join(
-            state.home(),
-            "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+    def operator(self) -> str:
+        return release.host_user()
+
+    @property
+    def host_agent(self) -> HostAgent:
+        """A Mac runs 1Password itself, whose socket lives in its group container."""
+        return HostAgent(
+            os.path.join(
+                state.home(),
+                "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+            ),
+            own_1password=True,
         )
+
+    def op_sock(self) -> str:
+        return self.host_agent.sock
+
+    def forwards_op(self) -> bool:
+        return self.host_agent.own_1password
 
     def ssh_facts(self) -> SshFacts:
         return SshFacts(
             self.ssh_port(),
-            release.host_user(),
+            self.operator(),
             os.path.join(state.home(), LIMA_USER_KEY),
             "none",
+            LOOPBACK,
         )
 
     def forward_port(self, guest_port: int) -> int:
@@ -580,6 +599,12 @@ class LimaDriver:
             )
         states = {RUNNING: VmState.RUNNING, "Stopped": VmState.OFF}
         return VmStatus(states.get(info.status, VmState.OTHER), info.status)
+
+    def exists(self) -> bool:
+        return self.vm_status() is not None
+
+    def hypervisor(self) -> Hypervisor:
+        return self
 
     def creation_refusal(self, size: Size) -> Optional[str]:
         # create() gives a named instance its own port, so any size is created.

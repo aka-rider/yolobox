@@ -8,7 +8,7 @@ It protects against:
 - a supply chain attack in a package the agent installs
 - macOS `systempolicyd` scanning every build write, which makes builds slow
 
-It does not lock the agent in. The VM reaches the internet, but not your computer or your local network.
+The VM reaches the internet, but not your computer or your local network.
 
 ## Prerequisites
 
@@ -27,7 +27,7 @@ sudo bash linux/host-setup.sh
 
 In 1Password, create an `SSH Key` item of type Ed25519 named `yolobox-disk`. It is the key to the VM's encrypted disk. On Linux, also create an Ed25519 `SSH Key` item named `yolobox-operator`, which `yo` logs in to the VM with. Put both items in a vault that the 1Password SSH agent serves.
 
-**Caution.** The disk has no recovery key. If you lose the `yolobox-disk` item, you lose the disk. Approve a `yolobox-disk` prompt only while you run `yo up`, `yo bootstrap` or `yo disk-grow` yourself. The VM can also ask the forwarded 1Password agent for that signature, and one approved signature is the disk passphrase.
+**Caution.** The disk has no recovery key. If you lose the `yolobox-disk` item, you lose the virtual machine.
 
 ## Install
 
@@ -67,9 +67,9 @@ The VM has two accounts.
 
 ### As the agent
 
-`agent` is a restricted account without `sudo`.
+`agent` is a restricted account without `sudo` made for running coding agents.
 
-The author prefers to work with the VM through [Herdr](https://herdr.dev/). When `herdr` is on your `PATH`, `yo bootstrap` adds the box to herdr's machine list.
+The author prefers to work with the VM through [Herdr](https://herdr.dev/). When `herdr` is on your `PATH`, `yo bootstrap` automatically adds the box to herdr's machine list.
 
 Without herdr, `yo enter` opens a shell as the agent.
 
@@ -96,18 +96,15 @@ The operator has your host account's name and `sudo`. You rarely need this accou
 | `yo aws-check` | check every allow-listed AWS profile from inside the VM |
 | `yo destroy [--yes]` | list the VM and everything on it, or delete them with `--yes` |
 | `yo -m <NAME> <command>` | drive a second machine instead of the default `yolobox` |
+| `yo -m ssh://[user@]host[:port] up` | attach this device to a box that runs on another host |
 
 Run `yo help <command>` or `yo <command> --help` for details.
 
-## Git
-
-Add the VM as a git remote over ssh. The host is `lima-yolobox`, or `lima-NAME` for `yo -m NAME`, on a Mac and on Linux:
+## A box on another host
 
 ```bash
-git remote add box agent@lima-yolobox:code/project    # the agent's ~/code/project
+yo -m ssh://[user@]hostname[:port] up
 ```
-
-Every checkout in the VM accepts a push into its current branch while its worktree is clean. Review what the agent committed before you run any of it on the host.
 
 ## Devbox
 

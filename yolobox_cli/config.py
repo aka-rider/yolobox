@@ -56,11 +56,15 @@ INITRD_SSH_BANNER_MARK = FACTS["initrd_ssh_banner_mark"]
 # rewrites its own `ssh.config` there on every start, so neither is that.
 USER_SSH_CONFIG = "user.ssh.config"
 YO_SSH_CONFIG = "yo.ssh.config"
+# The directory, relative to $HOME, of the instance directories that libvirt's
+# boxes and every box on another host have, on every host OS. Lima's own are
+# in ~/.lima.
+STATE_INSTANCES_DIR = ".local/state/yolobox/instances"
 # The one ~/.ssh/config line that reaches every machine on both hosts: libvirt's
 # instance files and Lima's. An Include applies only to the Host or Match block
 # it follows, so it belongs above the first one (ssh_config_reaches_box()).
 SSH_CONFIG_INCLUDE_LINE = "Include %s %s" % (
-    "~/.local/state/yolobox/instances/*/" + USER_SSH_CONFIG,
+    "~/%s/*/%s" % (STATE_INSTANCES_DIR, USER_SSH_CONFIG),
     "~/.lima/*/" + USER_SSH_CONFIG,
 )
 AGENT_USER = FACTS["agent_user"]
@@ -70,12 +74,12 @@ def operator_account(username: str) -> str:
     """The guest account the box creates for the operator, checked."""
     if not OPERATOR_ACCOUNT_RE.fullmatch(username):
         raise YoError(
-            "the host account name %r cannot name the operator's account in the "
+            "the account name %r cannot name the operator's account in the "
             "box: it must match %s" % (username, OPERATOR_ACCOUNT_RE.pattern)
         )
     if username == AGENT_USER:
         raise YoError(
-            "the host account is named %r, which is the box's agent account; "
+            "the operator's account is named %r, which is the box's agent account; "
             "the operator needs a different name" % AGENT_USER
         )
     return username
@@ -91,6 +95,9 @@ USAGE_EXIT = FACTS["usage_exit"]
 SSH_UNREACHABLE = 255
 # The hidden command the ssh config runs before an ssh to the box.
 ENSURE_FORWARDS_COMMAND = "_ensure-forwards"
+# The commands that act on the VM itself: for a box on another host, only its
+# host can run them.
+HOST_ONLY_COMMANDS = ("down", "bootstrap", "disk-grow", "port", "status")
 
 OP_GUEST_SOCK = FACTS["op_guest_sock"]
 AWS_BROKER_GUEST_SOCK = FACTS["aws_broker_guest_sock"]
@@ -109,6 +116,10 @@ LUKS_MAPPER = FACTS["luks_mapper"]
 
 # Title of the Ed25519 "SSH Key" item in 1Password that unlocks the disk.
 LUKS_KEY_ITEM = "yolobox-disk"
+# Title of the item whose public key is the operator's login to a box.
+OPERATOR_KEY_ITEM = "yolobox-operator"
+# What yo tells the operator while 1Password's agent is up and lists no key.
+NO_KEY_NOTICE = "1Password lists no key — unlock 1Password"
 
 # The guest's proxies of the forwarded sockets: each a socket unit, started by
 # a path unit of the same name once its forward exists.

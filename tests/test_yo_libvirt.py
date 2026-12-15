@@ -23,10 +23,8 @@ import shlex
 import shutil
 import socket
 import stat
-import struct
 import subprocess
 import tempfile
-import threading
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
@@ -35,7 +33,6 @@ from unittest import mock
 
 from shell_harness import require_tool
 from test_yo import (
-    ACCEPT_TIMEOUT_SECONDS,
     NOT_LISTENING,
     FakeHelper,
     FakeHome,
@@ -465,6 +462,12 @@ class LibvirtCase(FakeHome):
 
     def setUp(self):
         super().setUp()
+        # The session's own agent must never stand in for 1Password's.
+        environ = mock.patch.dict(os.environ)
+        environ.start()
+        self.addCleanup(environ.stop)
+        os.environ.pop("SSH_AUTH_SOCK", None)
+        os.environ.pop("SSH_CONNECTION", None)
         self.box, name = load_libvirt_yo(self.instance)
         self.addCleanup(unload_yo, name)
         self.host = FakeHost(self.box)
@@ -478,7 +481,7 @@ class LibvirtCase(FakeHome):
             mock.patch.object(self.box.release, "host_user", return_value=OPERATOR),
             mock.patch.object(self.box.shutil, "which", fake_which),
             mock.patch.object(
-                self.box.unlock, "ssh_banner", lambda port: self.host.banner
+                self.box.unlock, "ssh_banner", lambda address: self.host.banner
             ),
         ):
             patcher.start()
@@ -498,7 +501,7 @@ class LibvirtCase(FakeHome):
         self.driver = self.box.box.driver
         # Every ssh checks the operator's key is on offer first, so the host has
         # a 1Password agent that holds it; TestOperatorKey takes it away.
-        sock = Path(self.driver.op_sock())
+        sock = Path(self.driver.one_password_sock())
         sock.parent.mkdir(parents=True)
         sock.touch()
         self.real_agent_identities = self.box.agent.ssh_agent_identities
@@ -564,7 +567,7 @@ class LibvirtCase(FakeHome):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
-        sock = Path(self.driver.op_sock())
+        sock = Path(self.driver.one_password_sock())
         sock.unlink(missing_ok=True)
         server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         server.bind(str(sock))
@@ -585,7 +588,7 @@ class LibvirtCase(FakeHome):
         return status.word if status is not None else None
 
     def force_stop_command(self):
-        return self.box.state.hint(self.driver.hints.force_stop_command)
+        return self.box.state.hint(self.driver.vm_hints.force_stop_command)
 
     def lock_held(self, path=None):
         """Whether another process would have to wait for the lock at `path`,
@@ -948,106 +951,6 @@ class TestYoPort(LibvirtCase):
         self.assertTrue(os.path.exists(self.box.state.user_ssh_cfg()))
 
 
-class TestOperatorKey(LibvirtCase):
-    """The operator's key, read from a real unix socket that plays the agent."""
-
-    def setUp(self):
-        super().setUp()
-        patcher = mock.patch.object(
-            self.box.agent, "ssh_agent_identities", self.real_agent_identities
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        self.sock = Path(self.driver.op_sock())
-        self.sock.unlink()
-
-    def agent(self, identities):
-        """An agent on the socket that answers one key listing with `identities`."""
-        ssh_string = self.box.agent.ssh_string
-        reply = (
-            bytes([self.box.agent.SSH_AGENT_IDENTITIES_ANSWER])
-            + struct.pack(">I", len(identities))
-            + b"".join(
-                ssh_string(blob) + ssh_string(comment.encode())
-                for blob, comment in identities
-            )
-        )
-        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.addCleanup(server.close)
-        server.bind(str(self.sock))
-        server.listen(1)
-        # Bounded, so code that never asks fails its test instead of hanging
-        # the suite in the cleanup's join.
-        server.settimeout(ACCEPT_TIMEOUT_SECONDS)
-
-        def answer():
-            try:
-                conn, _ = server.accept()
-            except socket.timeout:
-                return
-            with conn:
-                (length,) = struct.unpack(">I", conn.recv(4))
-                conn.recv(length)
-                conn.sendall(ssh_string(reply))
-
-        thread = threading.Thread(target=answer)
-        thread.start()
-        self.addCleanup(thread.join)
-
-    def assert_agent_not_running(self, message):
-        self.assertTrue(
-            message.startswith(
-                "1Password is not running on this host: nothing serves its SSH agent "
-                "at %s" % self.sock
-            ),
-            message,
-        )
-
-    def test_the_one_key_with_the_title_is_chosen(self):
-        self.agent([(OTHER_BLOB, "yolobox-disk"), (KEY_BLOB, "yolobox-operator")])
-        self.assertEqual(self.driver.operator_key(), KEY_BLOB)
-
-    def test_no_key_with_the_title_is_an_error_naming_it(self):
-        self.agent([(OTHER_BLOB, "yolobox-disk")])
-        with self.assertRaises(self.box.YoError) as caught:
-            self.driver.operator_key()
-        self.assertIn("no key titled yolobox-operator", caught.exception.message)
-
-    def test_two_keys_with_the_title_are_an_error_not_a_guess(self):
-        self.agent([(KEY_BLOB, "yolobox-operator"), (OTHER_BLOB, "yolobox-operator")])
-        with self.assertRaises(self.box.YoError) as caught:
-            self.driver.operator_key()
-        self.assertIn("offers 2 keys titled yolobox-operator", caught.exception.message)
-
-    def test_a_missing_agent_socket_is_an_agent_not_running(self):
-        with self.assertRaises(self.box.YoError) as caught:
-            self.driver.operator_key()
-        self.assert_agent_not_running(caught.exception.message)
-
-    def test_an_agent_that_refuses_connections_is_not_running_with_the_cause(self):
-        self.dead_agent()
-        with self.assertRaises(self.box.YoError) as caught:
-            self.driver.operator_key()
-        self.assert_agent_not_running(caught.exception.message)
-        self.assertIn("Connection refused", caught.exception.message)
-
-    def test_an_agent_that_lists_no_key_says_the_one_notice_and_names_the_key(self):
-        self.agent([])
-        with self.assertRaises(self.box.YoError) as caught:
-            self.driver.operator_key()
-        self.assertTrue(
-            caught.exception.message.startswith(self.box.forwards.NO_KEY_NOTICE),
-            caught.exception.message,
-        )
-        self.assertIn(str(self.sock), caught.exception.message)
-        self.assertIn(
-            "its yolobox-operator key logs in to the box", caught.exception.message
-        )
-
-    def test_the_public_key_line_carries_the_key_and_the_title_only(self):
-        self.assertEqual(self.box.public_key_line(KEY_BLOB), PUBLIC_KEY)
-
-
 def gawk_argv():
     if REAL_WHICH("gawk"):
         return ["gawk"]
@@ -1135,6 +1038,7 @@ class TestSshConfig(LibvirtCase):
                 OPERATOR,
                 os.path.join(self.box.instance_dir(), "operator.pub"),
                 self.driver.op_sock(),
+                self.box.LOOPBACK,
             ),
         )
 
@@ -2462,7 +2366,7 @@ class TestADeadAgent(LibvirtCase):
                 self.box.main(["-m", "box", "down"])
         message = caught.exception.message
         self.assertTrue(message.startswith("not stopping it: "), message)
-        self.assertIn(self.driver.hints.login_fix, message)
+        self.assertIn(self.driver.vm_hints.login_fix, message)
         # The passphrase may have gone in earlier this boot: no force offered.
         self.assertNotIn(self.force_stop_command(), message)
         self.assertNotIn("shutdown", self.host.subcommands())
@@ -2574,7 +2478,7 @@ class TestAnSshdYoCannotIdentify(LibvirtCase):
         self.assertNotIn(self.force_stop_command(), text)
         self.assertNotIn("destroy", text)
         self.assertNotIn("yo -m box status", text)
-        self.assertIn(self.driver.hints.login_fix, text)
+        self.assertIn(self.driver.vm_hints.login_fix, text)
 
     def test_the_unknown_text_names_no_force(self):
         # A listed key may not sign, and root's probe may only have timed out:
@@ -2623,6 +2527,48 @@ class TestAnSshdYoCannotIdentify(LibvirtCase):
             if argv[0] == "ssh" and "-F" in argv and "/dev/null" not in argv
         ]
         self.assertEqual(pinned, [])
+
+
+class TestOnePasswordWinsOverAForwardedAgent(LibvirtCase):
+    """1Password's socket is there and so is a forwarded agent: the host has
+    1Password, so it serves, and both forwards are declared."""
+
+    def setUp(self):
+        super().setUp()
+        self.host.tagged_domain("box", FIRST_PORT)
+        os.environ["SSH_AUTH_SOCK"] = "/forwarded/agent.sock"
+        os.environ["SSH_CONNECTION"] = "192.0.2.1 50000 192.0.2.2 22"
+
+    def test_1password_is_the_hosts_agent(self):
+        self.assertEqual(self.driver.op_sock(), self.driver.one_password_sock())
+        self.assertTrue(self.driver.forwards_op())
+
+    def test_1password_quitting_mid_run_never_hands_its_forward_to_the_sessions_agent(
+        self,
+    ):
+        self.assertTrue(self.driver.forwards_op())
+        os.unlink(self.driver.one_password_sock())
+        self.assertEqual(self.driver.op_sock(), self.driver.one_password_sock())
+        self.assertTrue(self.driver.forwards_op())
+
+    def test_both_reverse_forwards_are_declared(self):
+        self.host.master_running = False
+        self.box.sshx.operator_master()
+        declared = {
+            argv[argv.index("-R") + 1] for argv in self.host.forwarded if "-R" in argv
+        }
+        self.assertEqual(len(declared), 2)
+        self.assertIn(
+            "[/run/yolobox-op/agent.sock]:[%s]" % self.driver.one_password_sock(),
+            declared,
+        )
+
+    def test_yo_ssh_forwards_the_agent_it_reads(self):
+        sock = self.driver.one_password_sock()
+        self.assertEqual(
+            self.box.sshx.forward_agent_opts(),
+            ["-o", "ForwardAgent=%s" % sock, "-o", "IdentityAgent=%s" % sock],
+        )
 
 
 class TestEnsureSession(LibvirtCase):
@@ -2747,7 +2693,11 @@ class TestDefinition(LibvirtCase):
             mock.patch.object(
                 self.box.shutil, "which", return_value="/usr/bin/getfacl"
             ),
-            mock.patch.object(self.driver, "operator_key", return_value=KEY_BLOB),
+            mock.patch.object(
+                self.box.agent,
+                "ssh_agent_identities",
+                return_value=[(KEY_BLOB, "yolobox-operator")],
+            ),
             mock.patch.object(self.box.unlock, "unlock_disk"),
             mock.patch.object(self.box.unlock, "wait_for_operator"),
         ):
@@ -3005,7 +2955,7 @@ class TestUpOfAStoppedBoxWithoutOnePassword(ExistingBoxCase):
         )
         patcher.start()
         self.addCleanup(patcher.stop)
-        os.unlink(self.driver.op_sock())
+        os.unlink(self.driver.one_password_sock())
 
     def test_up_says_1password_is_not_running_on_stderr_and_starts_nothing(self):
         stderr = io.StringIO()
@@ -3021,6 +2971,154 @@ class TestUpOfAStoppedBoxWithoutOnePassword(ExistingBoxCase):
         )
         self.assertIn(self.driver.op_sock(), message)
         self.assertEqual(self.writes(), [])
+
+
+class TestOnlyAnSshSessionsAgentStandsIn(ExistingBoxCase):
+    """A host without 1Password takes the session's agent only inside an ssh
+    session that holds one: a desktop's own agent never stands in for it, and
+    the first use then reports that 1Password is missing."""
+
+    def setUp(self):
+        super().setUp()
+        os.unlink(self.driver.one_password_sock())
+
+    def agent_of_a_session_with(self, **environment):
+        """The agent a fresh `yo` decides on in a session with `environment`:
+        its socket, and whether it is this host's own 1Password."""
+        with mock.patch.dict(os.environ, environment):
+            host = self.box.LibvirtDriver()
+            return host.op_sock(), host.forwards_op()
+
+    def test_a_session_agent_needs_an_ssh_session_and_a_socket(self):
+        one_password = (self.driver.one_password_sock(), True)
+        for environment in (
+            {"SSH_AUTH_SOCK": "", "SSH_CONNECTION": "192.0.2.1 50000 192.0.2.2 22"},
+            {"SSH_AUTH_SOCK": "/desktop/agent.sock"},
+            {"SSH_AUTH_SOCK": "/desktop/agent.sock", "SSH_CONNECTION": ""},
+        ):
+            with self.subTest(environment=environment):
+                self.assertEqual(
+                    self.agent_of_a_session_with(**environment), one_password
+                )
+
+    def test_an_ssh_session_with_an_agent_is_the_hosts_agent(self):
+        environment = {
+            "SSH_AUTH_SOCK": "/forwarded/agent.sock",
+            "SSH_CONNECTION": "192.0.2.1 50000 192.0.2.2 22",
+        }
+        self.assertEqual(
+            self.agent_of_a_session_with(**environment),
+            ("/forwarded/agent.sock", False),
+        )
+
+
+class TestAForwardedAgentInPlaceOf1Password(ExistingBoxCase):
+    """A host that has no 1Password of its own, and a session that carries an
+    agent forwarded to it (`ssh -A host yo up`): that agent unlocks the disk and
+    logs in as the operator, and nothing of it reaches the box."""
+
+    FORWARDED = "/forwarded/agent.sock"
+
+    def setUp(self):
+        super().setUp()
+        os.unlink(self.driver.one_password_sock())
+        os.environ["SSH_AUTH_SOCK"] = self.FORWARDED
+        os.environ["SSH_CONNECTION"] = "192.0.2.1 50000 192.0.2.2 22"
+
+    def test_the_forwarded_agent_is_the_hosts_agent_and_1password_is_not_forwarded(
+        self,
+    ):
+        self.assertEqual(self.driver.op_sock(), self.FORWARDED)
+        self.assertFalse(self.driver.forwards_op())
+
+    def test_the_agent_is_decided_once_so_1password_coming_back_changes_nothing(self):
+        self.assertEqual(self.driver.op_sock(), self.FORWARDED)
+        Path(self.driver.one_password_sock()).touch()
+        self.assertEqual(self.driver.op_sock(), self.FORWARDED)
+        self.assertFalse(self.driver.forwards_op())
+
+    def test_the_written_ssh_config_names_the_sessions_agent_never_its_path(self):
+        self.box.sshconfig.write_ssh_config()
+        with open(self.box.ssh_cfg()) as handle:
+            text = handle.read()
+        self.assertEqual(text.count('  IdentityAgent "SSH_AUTH_SOCK"\n'), 2)
+        self.assertNotIn(self.FORWARDED, text)
+
+    def test_up_asks_the_forwarded_agent_for_the_key_and_says_what_it_forwards(self):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            error, stubs = self.up()
+        self.assertIsNone(error)
+        stubs["luks_key"].assert_called_once_with(self.FORWARDED)
+        self.assertEqual(
+            stderr.getvalue(),
+            "yo: this host has no 1Password: the agent forwarded to this ssh "
+            "session (%s) unlocked the box and logged in, and no 1Password "
+            "forward is declared from this host\n" % self.FORWARDED,
+        )
+
+    def bootstrap_says(self):
+        """What `yo bootstrap` prints on stderr once its build is over."""
+        args = self.box.build_parser().parse_args(
+            ["bootstrap", "--version", "github:x/y/z"]
+        )
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(self.box.vm, "bootstrap"),
+            contextlib.redirect_stderr(stderr),
+        ):
+            self.box.cmd_bootstrap(args)
+        return stderr.getvalue()
+
+    def test_bootstrap_says_what_forwarded_agent_unlocked_the_box_as_up_does(self):
+        self.assertEqual(
+            self.bootstrap_says(),
+            "yo: this host has no 1Password: the agent forwarded to this ssh "
+            "session (%s) unlocked the box and logged in, and no 1Password "
+            "forward is declared from this host\n" % self.FORWARDED,
+        )
+
+    def test_the_operators_master_declares_the_aws_forward_and_no_1password_one(self):
+        self.host.master_running = False
+        self.box.sshx.operator_master()
+        (declared,) = self.reverse_forward_specs()
+        self.assertIn(self.box.config.AWS_BROKER_GUEST_SOCK, declared)
+
+    def test_only_the_aws_forward_is_required_of_the_guest(self):
+        with (
+            mock.patch.object(self.box.aws, "ensure_aws_broker", return_value=True),
+            mock.patch.object(self.box.forwards, "require_forwards") as required,
+        ):
+            self.box.forwards.vm_services()
+        ((used,), _) = required.call_args
+        self.assertEqual([forward.name for forward in used], ["aws-broker"])
+
+    def test_yo_ssh_forwards_no_agent_but_reads_the_forwarded_one(self):
+        opts = self.box.sshx.forward_agent_opts()
+        self.assertEqual(opts, ["-o", "IdentityAgent=SSH_AUTH_SOCK"])
+
+    def test_status_probes_no_1password_forward_and_says_it_has_none(self):
+        lines = []
+        report = self.box.ui.Report()
+        helper = subprocess.CompletedProcess([], 0, "version=1\n", "")
+        with (
+            mock.patch.object(self.box.ui, "out", lines.append),
+            mock.patch.object(self.box.guest, "guest_helper", return_value=helper),
+            mock.patch.object(self.box.forwards, "judge_forward") as probed,
+        ):
+            self.box.status.status_guest(report)
+        probed.assert_not_called()
+        self.assertIn("1password: not forwarded from this host, which has none", lines)
+        self.assertNotIn("1password", " ".join(report.warnings))
+
+    def reverse_forward_specs(self):
+        return list(
+            dict.fromkeys(
+                argv[argv.index("-R") + 1]
+                for argv in self.host.forwarded
+                if "-R" in argv
+            )
+        )
 
 
 class TestVmUpOnAnExistingBox(ExistingBoxCase):
@@ -3872,7 +3970,11 @@ class TestStart(LibvirtCase):
                 self.box.shutil, "which", return_value="/usr/bin/getfacl"
             ),
             mock.patch.object(self.box.libvirt, "ensure_seed", return_value=str(seed)),
-            mock.patch.object(self.driver, "operator_key", return_value=KEY_BLOB),
+            mock.patch.object(
+                self.box.agent,
+                "ssh_agent_identities",
+                return_value=[(KEY_BLOB, "yolobox-operator")],
+            ),
             mock.patch.object(self.box.unlock, "unlock_disk") as unlock,
             mock.patch.object(self.box.unlock, "wait_for_operator"),
             mock.patch.object(
@@ -4281,7 +4383,11 @@ class TestADomainThatDiesWhileYoWaits(LibvirtCase):
             mock.patch.object(
                 self.box.shutil, "which", return_value="/usr/bin/getfacl"
             ),
-            mock.patch.object(self.driver, "operator_key", return_value=KEY_BLOB),
+            mock.patch.object(
+                self.box.agent,
+                "ssh_agent_identities",
+                return_value=[(KEY_BLOB, "yolobox-operator")],
+            ),
             # A wait that polls again has missed the domain going away.
             mock.patch.object(
                 self.box.unlock.time,

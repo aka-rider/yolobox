@@ -904,7 +904,7 @@ class TestEveryGuestCommandGoesThroughSshx(unittest.TestCase):
                 ("sshx.py", "control_argv"): 1,
                 ("unlock.py", "unpinned_argv"): 1,
                 ("sshconfig.py", "ssh_config_reach"): 1,
-                ("sshconfig.py", "written_port"): 1,
+                ("sshconfig.py", "written_endpoint"): 1,
             },
         )
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import functools
 import hashlib
 import hmac
@@ -9,8 +10,13 @@ import socket
 import struct
 from typing import Callable, List, Optional, Sequence, Tuple, TypeVar
 
-from . import state, ui
-from .config import LUKS_KEY_ITEM
+from . import proc, state, ui
+from .config import (
+    FILE_MODE_PRIVATE,
+    LUKS_KEY_ITEM,
+    NO_KEY_NOTICE,
+    OPERATOR_KEY_ITEM,
+)
 from .ui import YoError
 
 
@@ -206,6 +212,45 @@ def unique_key_titled(identities: Sequence[Tuple[bytes, str]], title: str) -> by
             % (len(blobs), title)
         )
     return blobs[0]
+
+
+def operator_key(sock_path: str) -> bytes:
+    """The OPERATOR_KEY_ITEM key's blob, as the agent at `sock_path` lists it."""
+    identities = ssh_agent_identities(sock_path)
+    # An agent that lists no key at all cannot serve the login now, which is
+    # the shape a locked or half-started 1Password may take; one that lists
+    # others but not this key gets unique_key_titled's own message. A missing
+    # or dead agent never gets here: ssh_agent_identities raises it.
+    if not identities:
+        raise YoError(
+            "%s (the agent at %s; its %s key logs in to the box)"
+            % (NO_KEY_NOTICE, sock_path, OPERATOR_KEY_ITEM)
+        )
+    return unique_key_titled(identities, OPERATOR_KEY_ITEM)
+
+
+def public_key_line(blob: bytes) -> str:
+    return "%s %s %s" % (
+        key_type(blob),
+        base64.b64encode(blob).decode("ascii"),
+        OPERATOR_KEY_ITEM,
+    )
+
+
+def write_operator_pub(sock_path: str) -> str:
+    """Write the public half of the operator's key, as the agent at `sock_path`
+    lists it, into the instance directory, which is the identity file of the
+    box's ssh config, and return its line. The file is written only when its
+    text differs."""
+    line = public_key_line(operator_key(sock_path))
+    path = state.operator_pub_path()
+    if proc.read_text_file(path) != line + "\n":
+        proc.private_dir(state.instance_dir())
+        # 0600 though it is public: when the agent is gone, ssh tries the
+        # IdentityFile as a private key and warns UNPROTECTED PRIVATE KEY FILE
+        # on any other mode, which misnames the failure.
+        proc.atomic_write(path, line + "\n", FILE_MODE_PRIVATE)
+    return line
 
 
 def pick_luks_key(identities: Sequence[Tuple[bytes, str]]) -> bytes:

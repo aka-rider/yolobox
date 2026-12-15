@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import subprocess
 from typing import List, NamedTuple, Optional, Sequence
 
@@ -18,7 +21,8 @@ HOST_KEY_PATHS = " ".join(
 )
 
 
-def ensure_guest_known_hosts() -> None:
+def ensure_guest_known_hosts() -> List[str]:
+    """Pin the guest's host keys, and return the pin's lines."""
     # The herdr alias's UserKnownHostsFile has to be pre-populated with the
     # guest's real key: herdr passes -o StrictHostKeyChecking=yes on the
     # command line for every saved machine, which overrides anything weaker
@@ -55,6 +59,34 @@ def ensure_guest_known_hosts() -> None:
     proc.atomic_write(
         state.known_hosts_path(), "\n".join(lines) + "\n", FILE_MODE_PRIVATE
     )
+    return lines
+
+
+def fingerprint_notices(pin_lines: Sequence[str]) -> List[str]:
+    """One line per pinned host key naming its fingerprint, ssh's own SHA256
+    form, and the command that prints the same on the box. A box on another
+    host is pinned on first use, so this is what the operator compares."""
+    notices = []
+    for line in pin_lines:
+        _, key_type, blob = line.split()
+        try:
+            digest = hashlib.sha256(base64.b64decode(blob, validate=True)).digest()
+        except binascii.Error as malformed:
+            raise YoError(
+                "the guest's %s host key is not valid base64 (%s)"
+                % (key_type, malformed)
+            )
+        notices.append(
+            "yo: pinned %s's host key SHA256:%s (%s); compare it with `ssh-keygen -lf "
+            "/etc/ssh/ssh_host_%s_key.pub` on the box"
+            % (
+                state.box.name,
+                base64.b64encode(digest).decode("ascii").rstrip("="),
+                key_type,
+                key_type.removeprefix("ssh-"),
+            )
+        )
+    return notices
 
 
 def guest_helper(

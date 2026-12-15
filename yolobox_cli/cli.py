@@ -7,7 +7,7 @@ import functools
 import os
 import re
 import signal
-from typing import Callable, Sequence
+from typing import Callable, Sequence, Tuple
 
 from . import (
     config,
@@ -16,6 +16,7 @@ from . import (
     forwards,
     proc,
     release,
+    remote,
     session,
     sshconfig,
     sshx,
@@ -27,13 +28,15 @@ from . import (
 from .config import (
     DEFAULT_INSTANCE,
     ENSURE_FORWARDS_COMMAND,
+    HOST_ONLY_COMMANDS,
     MAX_PORT,
     MIN_DISK_GIB,
     MIN_DISK_WHY,
     MIN_MEMORY_GIB,
     MIN_MEMORY_WHY,
 )
-from .driver import Driver
+from .driver import BoxAccess, Hypervisor
+from .remote import RemoteDriver
 from .ui import YoError
 
 
@@ -48,11 +51,22 @@ INSTANCE_NAME_RE = re.compile(r"[A-Za-z0-9]+(?:[._-][A-Za-z0-9]+)*")
 def instance_name(value: str) -> str:
     """argparse `type=` of -m/--machine: a lima instance name `yo` can drive,
     whose instance directory on this host holds the box's unix sockets: a
-    name too long for them is refused before any command runs."""
+    name too long for them is refused before any command runs. A box of
+    another host is named by its address, `ssh://[user@]hostname[:port]`, and
+    its name is derived from it (remote.parse); the value is returned as given."""
+    if remote.is_url(value):
+        try:
+            name = remote.parse(value).name
+        except YoError as refused:
+            raise argparse.ArgumentTypeError(refused.message)
+        instances_dir = config.STATE_INSTANCES_DIR
+    else:
+        name = value
+        instances_dir = driver_for(config.HOST_PLATFORM).instances_dir
     if (
-        not INSTANCE_NAME_RE.fullmatch(value)
-        or value.startswith("lima-")
-        or not config.HOSTNAME_LABEL_RE.fullmatch(state.hostname_for(value))
+        not INSTANCE_NAME_RE.fullmatch(name)
+        or name.startswith("lima-")
+        or not config.HOSTNAME_LABEL_RE.fullmatch(state.hostname_for(name))
     ):
         # "lima-" is excluded because instance "lima-x" would give its herdr alias
         # the name of instance "x"'s ssh host. The hostname rule excludes '.' and
@@ -60,18 +74,16 @@ def instance_name(value: str) -> str:
         # box's hostname, yolobox-<name>, is one DNS label of at most 63.
         raise argparse.ArgumentTypeError(
             "%r is not a usable machine name (letters and digits, joined by "
-            "single '-', at most 55 characters, not starting with 'lima-')" % value
+            "single '-', at most 55 characters, not starting with 'lima-')" % name
         )
-    directory = state.instance_dir_of(
-        driver_for(config.HOST_PLATFORM).instances_dir, value
-    )
+    directory = state.instance_dir_of(instances_dir, name)
     refusal = state.sockets_refusal(directory, config.HOST_PLATFORM)
     if refusal is not None:
         raise argparse.ArgumentTypeError(refusal)
     return value
 
 
-def driver_for(platform: str) -> Driver:
+def driver_for(platform: str) -> Hypervisor:
     """The driver for a host OS, spelled as sys.platform does.
 
     Each driver module is imported here and nowhere else, because a host ships
@@ -86,6 +98,20 @@ def driver_for(platform: str) -> Driver:
 
         return libvirt.LIBVIRT
     raise YoError("yo drives the box from macOS or Linux, not %r" % platform)
+
+
+def chosen_box(machine: str) -> Tuple[BoxAccess, str]:
+    """The driver and the name of the box -m names: this host's own, or a box on
+    another host, given by its address or recorded under its name by an earlier
+    address."""
+    local = driver_for(config.HOST_PLATFORM)
+    address = (
+        remote.parse(machine) if remote.is_url(machine) else remote.recorded(machine)
+    )
+    if address is None:
+        return local, machine
+    remote.refuse_taken_name(address, local)
+    return RemoteDriver(address, local), address.name
 
 
 def guest_port_number(value: str) -> int:
@@ -198,7 +224,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="NAME",
         type=instance_name,
         default=DEFAULT_INSTANCE,
-        help="machine to drive (default: %s); accepted before or after "
+        help="machine to drive (default: %s), or the address of a box on another "
+        "host, ssh://[user@]hostname[:port]; accepted before or after "
         "the command" % DEFAULT_INSTANCE,
     )
     # session: the command talks to the guest, so main() first brings up the
@@ -209,8 +236,14 @@ def build_parser() -> argparse.ArgumentParser:
     # they are missing. `port` is not flagged: on a Mac it refuses before it
     # touches anything, and Linux's forward_port does it. needs_tool: main()
     # first checks the host has the driver's tool (limactl, or libvirt's host).
+    # host_only: the command acts on the VM itself (config.HOST_ONLY_COMMANDS),
+    # so for a box on another host main() refuses it and names its host's command.
     parser.set_defaults(
-        needs_driver=True, needs_tool=True, session=False, ssh_first=False
+        needs_driver=True,
+        needs_tool=True,
+        session=False,
+        ssh_first=False,
+        host_only=False,
     )
     # A metavar of its own: the default lists every command, the hidden one too.
     subparsers = parser.add_subparsers(dest="command", required=True, metavar="command")
@@ -223,6 +256,8 @@ def build_parser() -> argparse.ArgumentParser:
             formatter_class=argparse.RawDescriptionHelpFormatter,
             allow_abbrev=False,
         )
+        if name in HOST_ONLY_COMMANDS:
+            sub.set_defaults(host_only=True)
         # SUPPRESS: a subparser default would overwrite a -m given before the command.
         sub.add_argument(
             "-m",
@@ -249,7 +284,11 @@ def build_parser() -> argparse.ArgumentParser:
         "again, so it boots twice and 1Password is asked once. A box that is up is\n"
         "refused all three: yo down && yo up --memory N. A box starts only when\n"
         "the host's free memory (MemAvailable on Linux) holds its memory and 4 GiB\n"
-        "more.",
+        "more.\n"
+        "On a box another host runs (-m ssh://[user@]hostname[:port]), it attaches\n"
+        "this device to the box instead: the ssh config, the host key, the herdr\n"
+        "machine and the forwards. It starts and unlocks nothing and takes no size\n"
+        "flag; down, bootstrap, disk-grow, port and status run on the box's host.",
     )
     add_size_arguments(up)
     up.set_defaults(func=vm.cmd_up)
@@ -265,7 +304,8 @@ def build_parser() -> argparse.ArgumentParser:
         "box is powered off without asking, and its AWS broker stopped. Without\n"
         "--yes it only lists what would be removed. It leaves what the host\n"
         "shares between machines: the Include line in ~/.ssh/config and the\n"
-        "downloaded base image.",
+        "downloaded base image. On a box another host runs, it removes only\n"
+        "this device's registration of the box and leaves the box itself.",
     )
     destroy.add_argument(
         "--yes",
@@ -466,15 +506,38 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def remote_command(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, box: RemoteDriver
+) -> Callable[[argparse.Namespace], None]:
+    """What the command does for a box on another host, decided before anything
+    is written: the host's own commands are refused, `up` attaches this device
+    to the box (and records it, once the box answered), and any other command
+    needs the box attached already."""
+    if args.host_only:
+        raise remote.host_only(args.command)
+    if args.func is not vm.cmd_up:
+        remote.require_attached(box.address)
+        return args.func
+    if vm.asked_size(args).asked:
+        parser.error(
+            "--memory, --disk and --cpus size a box its host runs: give them "
+            "to yo up there"
+        )
+    return functools.partial(vm.cmd_attach, box.address)
+
+
 def main(argv: Sequence[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.needs_driver:
-        state.set_box(driver_for(config.HOST_PLATFORM), args.machine)
+        box_driver, name = chosen_box(args.machine)
+        state.set_box(box_driver, name)
         # Refused here, before any tool runs: the name reaches the box's cidata
         # and its sshd config, and nix/base.nix would refuse it only at the
         # rebuild, after the box was created.
-        config.operator_account(release.host_user())
+        config.operator_account(state.driver().operator())
+        if isinstance(box_driver, RemoteDriver):
+            args.func = remote_command(parser, args, box_driver)
         if args.needs_tool:
             state.driver().require_tool()
         if args.ssh_first:

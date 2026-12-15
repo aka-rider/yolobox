@@ -18,7 +18,7 @@ from .config import (
     SSH_UNREACHABLE,
     VERSION_STAMP,
 )
-from .driver import Removal, SshFacts
+from .driver import Removal, SshFacts, identity_agent
 from .sshconfig import FIRST_CONTACT_OPTS
 from .ui import YoError
 
@@ -186,33 +186,35 @@ def stop_master(role: SshRole, failure: str) -> None:
         )
 
 
-def agent_master_removals() -> List[Removal]:
-    """Closing the agent account's ssh master, if one runs. The agent role's mux
-    sessions open it (ControlMaster auto, ControlPersist yes) on both drivers,
-    at a socket inside the instance directory, so it must quit before that
-    directory goes."""
-    if not master_alive(AGENT):
+def master_removals(role: SshRole) -> List[Removal]:
+    """Closing the role's ssh master, if one runs. Both roles' mux sessions open
+    one (ControlMaster auto, ControlPersist yes) at a socket inside the
+    instance directory, so it must quit before that directory goes."""
+    if not master_alive(role):
         return []
 
     def close(held: state.HeldBox) -> None:
         stop_master(
-            AGENT,
-            "%s's agent ssh master is still running after `ssh -O exit`"
-            % state.box.name,
+            role,
+            "%s's %s ssh master is still running after `ssh -O exit`"
+            % (state.box.name, role.name),
         )
 
-    return [Removal("close the agent's ssh master", close)]
+    return [Removal("close the %s's ssh master" % role.name, close)]
 
 
 def forward_agent_opts() -> List[str]:
     """`yo ssh`'s forward of 1Password's agent. ssh requests a forward only
     while it holds an agent itself, and the ssh config gives the Lima roles
     IdentityAgent none, so the forwarded agent is the identity agent too;
-    IdentitiesOnly in the config keeps the login on the instance's own key."""
-    sock = state.driver().op_sock()
-    return sshconfig.ssh_opt("ForwardAgent", sock) + sshconfig.ssh_opt(
-        "IdentityAgent", sock
-    )
+    IdentitiesOnly in the config keeps the login on the instance's own key. A host
+    that has no 1Password of its own holds a forwarded agent, which is never
+    forwarded onward: the login only reads its keys."""
+    host = state.driver()
+    identity = sshconfig.ssh_opt("IdentityAgent", identity_agent(host))
+    if not host.forwards_op():
+        return identity
+    return sshconfig.ssh_opt("ForwardAgent", host.op_sock()) + identity
 
 
 def session_run(
@@ -368,10 +370,12 @@ def bootstrapped() -> bool:
 def reverse_forwards() -> List[Tuple[str, str]]:
     """The reverse forwards of the operator's master, each its name for a
     message and its `-R` spec, `guest socket:host socket`: 1Password's agent,
-    and the AWS broker's socket."""
-    pairs = [
-        ("1Password", OP_GUEST_SOCK, state.driver().op_sock()),
-        ("AWS broker", AWS_BROKER_GUEST_SOCK, state.aws_broker_sock()),
+    and the AWS broker's socket. A host that has no 1Password of its own
+    declares only the second: it holds a forwarded agent, which no box may be
+    handed on."""
+    op = [("1Password", OP_GUEST_SOCK, state.driver().op_sock())]
+    pairs = (op if state.driver().forwards_op() else []) + [
+        ("AWS broker", AWS_BROKER_GUEST_SOCK, state.aws_broker_sock())
     ]
     return [
         (name, "%s:%s" % (sshconfig.forward_path(guest), sshconfig.forward_path(host)))
@@ -431,7 +435,7 @@ def not_bootstrapped_message() -> str:
     return (
         "%s is not bootstrapped yet: it has no agent account, and nothing is "
         "forwarded into it; build it with: %s"
-        % (state.box.name, state.yo_cmd("bootstrap"))
+        % (state.box.name, state.box_cmd("bootstrap"))
     )
 
 
@@ -468,7 +472,7 @@ def broken_agent_login() -> Optional[str]:
         return (
             "%s is bootstrapped, but its sshd refuses the agent's login; run %s, "
             "which declares the account again: %s"
-            % (state.box.name, state.yo_cmd("bootstrap"), ssh_said.strip())
+            % (state.box.name, state.box_cmd("bootstrap"), ssh_said.strip())
         )
     return (
         "%s is bootstrapped, but the agent's login shell does not run `echo %s`: "
@@ -478,7 +482,7 @@ def broken_agent_login() -> Optional[str]:
             state.box.name,
             AGENT_LOGIN_WORD,
             state.yo_cmd("ssh"),
-            state.yo_cmd("bootstrap"),
+            state.box_cmd("bootstrap"),
             completed.returncode,
             proc.what_it_said(completed),
         )

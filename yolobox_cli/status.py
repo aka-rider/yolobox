@@ -144,7 +144,7 @@ def fstype_line(fstype: str) -> StatusLine:
     if fstype == vm.DISK_FSTYPE_PLAIN:
         return StatusLine(
             "disk: %s is %s — NOT encrypted; rebuild and reboot: %s"
-            % (LUKS_DEVICE, fstype, state.yo_cmd("bootstrap")),
+            % (LUKS_DEVICE, fstype, state.box_cmd("bootstrap")),
             True,
         )
     return StatusLine(
@@ -189,7 +189,7 @@ def network_line(
     return StatusLine(
         "network: WARNING the guest reaches neither the internet nor the gateway's DNS — "
         "check %s's %s line and the host's VPN"
-        % (state.yo_cmd("status"), state.driver().name),
+        % (state.box_cmd("status"), state.driver().name),
         True,
     )
 
@@ -241,7 +241,7 @@ def guest_lines(
                 "or raise the ceiling with: %s"
                 % (
                     state.yo_cmd("gc", "--deep", "--yes"),
-                    state.yo_cmd("disk-grow", "<GiB>"),
+                    state.box_cmd("disk-grow", "<GiB>"),
                 ),
                 True,
             )
@@ -278,7 +278,12 @@ def status_guest(report: Report) -> None:
     operator and the agent's probe of the 1Password forward. The probe is
     made first and printed after the helper's own header: a box whose helper
     fails still says whether its forward is up."""
-    forward = forward_line("1password", forwards.one_password_forward())
+    op = forwards.op_forward()
+    forward = (
+        StatusLine("1password: not forwarded from this host, which has none")
+        if op is None
+        else forward_line("1password", op)
+    )
     completed = guest.guest_helper(OPERATOR, "status")
     if completed.returncode != 0:
         # A bootstrapped box whose helper fails: a box built by another yo may
@@ -292,7 +297,7 @@ def status_guest(report: Report) -> None:
                     proc.failure_detail(completed),
                     "on the box",
                 ),
-                state.yo_cmd("bootstrap"),
+                state.box_cmd("bootstrap"),
             )
         )
         report.emit(forward)
@@ -399,12 +404,12 @@ def initrd_disk_line(ask_pending: bool) -> str:
     if ask_pending:
         return "disk: locked — %s; %s" % (
             unlock.waiting_in_initrd(),
-            state.yo_cmd("up"),
+            state.box_cmd("up"),
         )
     return (
         "disk: locked — %s is in its initrd with no passphrase ask pending: "
         "encrypting its disk in place, or stuck; do not stop it, finish the boot "
-        "with: %s" % (state.box.name, state.yo_cmd("up"))
+        "with: %s" % (state.box.name, state.box_cmd("up"))
     )
 
 
@@ -415,9 +420,11 @@ def status_boot_stage(report: Report) -> bool:
     would warn about. Root is asked only under the box lock, so a box in its
     initrd is looked inside only while no other yo acts on it."""
     endpoint = state.driver().ssh_facts()
-    banner = unlock.endpoint_kind(endpoint.port)
+    banner = unlock.endpoint_kind(endpoint.address)
     if banner.kind is Endpoint.UNKNOWN:
-        report.warn("vm: %s" % unlock.unknown_banner_error(banner).message)
+        report.warn(
+            "vm: %s" % unlock.unknown_banner_error(banner, endpoint.address).message
+        )
         return False
     if banner.kind is not Endpoint.INITRD:
         return report_stage(report, unlock.operator_stage(endpoint, banner))
@@ -433,7 +440,7 @@ def status_boot_stage(report: Report) -> bool:
         report.warn(
             "vm: %s is in its initrd, and another yo is acting on it (an up may "
             "be unlocking it), so yo does not look inside; run %s again when "
-            "that command is done" % (state.box.name, state.yo_cmd("status"))
+            "that command is done" % (state.box.name, state.box_cmd("status"))
         )
         return False
 
@@ -447,14 +454,14 @@ def report_stage(report: Report, stage: unlock.Stage) -> bool:
     else:
         report.warn(
             "vm: unreachable%s — is it up? start it with: %s"
-            % (unlock.stage_said(stage), state.yo_cmd("up"))
+            % (unlock.stage_said(stage), state.box_cmd("up"))
         )
     return False
 
 
 def cmd_status(args: argparse.Namespace) -> None:
     report = Report()
-    listing_failure = state.driver().show_status()
+    listing_failure = state.hypervisor().show_status()
     if listing_failure is not None:
         report.warn(listing_failure)
 
@@ -477,7 +484,7 @@ def cmd_status(args: argparse.Namespace) -> None:
             report.warn("vm: lost while probing — %s" % lost.message)
 
     for line in driver_lines(
-        "the disk image's size", state.driver().disk_image, disk_image_lines
+        "the disk image's size", state.hypervisor().disk_image, disk_image_lines
     ):
         report.emit(line)
 
