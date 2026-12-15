@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import contextlib
+import enum
 import http.server
 import io
 import json
@@ -298,9 +299,51 @@ def run_aws(argv):
     return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
 
 
+class MintFailure(enum.Enum):
+    """Why a mint failed, as far as the guest is told."""
+
+    SSO_LOGIN = "sso_login"
+    DENIED = "denied"
+    OTHER = "other"
+
+
+class MintError(NamedTuple):
+    kind: MintFailure
+    text: str  # one line for broker.log; never shown to the guest
+
+
+# The CLI's stderr wording, checked in this order; a failure matching none is OTHER.
+STDERR_MARKERS = (
+    (
+        MintFailure.SSO_LOGIN,
+        (
+            "Token has expired",
+            "refresh failed",
+            "Error loading SSO Token",
+            "SSO session associated with this profile has expired",
+        ),
+    ),
+    (
+        MintFailure.DENIED,
+        ("ForbiddenException", "AccessDenied", "UnauthorizedException"),
+    ),
+)
+
+
+def classify_stderr(stderr):
+    for kind, markers in STDERR_MARKERS:
+        if any(marker in stderr for marker in markers):
+            return kind
+    return MintFailure.OTHER
+
+
+def other_failure(text):
+    return None, MintError(MintFailure.OTHER, text)
+
+
 # Runs the host's full credential resolution for the profile (including any
-# credential_process) and returns the process-format JSON, or
-# (None, <one-line error>) on any failure. Never raises: every caller turns a
+# credential_process) and returns (the process-format JSON, None), or
+# (None, MintError) on any failure. Never raises: every caller turns a
 # failure into ERROR=/500 output instead.
 def export_credentials(profile):
     try:
@@ -316,12 +359,11 @@ def export_credentials(profile):
             ]
         )
     except subprocess.TimeoutExpired:
-        return (
-            None,
-            f"'aws configure export-credentials' timed out after {MINT_TIMEOUT_SECONDS}s",
+        return other_failure(
+            f"'aws configure export-credentials' timed out after {MINT_TIMEOUT_SECONDS}s"
         )
     except FileNotFoundError:
-        return None, "'aws' is not on PATH"
+        return other_failure("'aws' is not on PATH")
 
     stdout = proc.stdout.decode("utf-8", "replace")
     stderr = proc.stderr.decode("utf-8", "replace")
@@ -329,8 +371,8 @@ def export_credentials(profile):
         # Never stdout: a CLI that fails after printing the credentials would
         # put them in broker.log. Its size says whether it printed at all.
         detail = stderr.strip() or f"no stderr, {len(proc.stdout)} bytes of stdout"
-        return (
-            None,
+        return None, MintError(
+            classify_stderr(stderr),
             f"'aws configure export-credentials --profile {profile}' failed "
             f"(exit {proc.returncode}): {detail}",
         )
@@ -338,16 +380,15 @@ def export_credentials(profile):
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as e:
-        return None, f"unparseable export-credentials output: {e}"
+        return other_failure(f"unparseable export-credentials output: {e}")
 
     if not isinstance(data, dict):
-        return (
-            None,
-            f"export-credentials output is a {type(data).__name__}, not an object",
+        return other_failure(
+            f"export-credentials output is a {type(data).__name__}, not an object"
         )
 
     if not data.get("SessionToken"):
-        return None, (
+        return other_failure(
             f"profile '{profile}' returned no SessionToken — these are long-lived keys and "
             "must never be served to the guest. Remove it from the broker's --allow list, or "
             "point its aws config at a role_arn/credential_process instead of a static IAM user."
@@ -357,14 +398,13 @@ def export_credentials(profile):
     for field in ("AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration"):
         value = data.get(field)
         if not isinstance(value, str) or not value:
-            return (
-                None,
-                f"export-credentials field {field} is missing or not a non-empty string",
+            return other_failure(
+                f"export-credentials field {field} is missing or not a non-empty string"
             )
     try:
         expiration = parse_expiration(data["Expiration"])
     except ValueError as e:
-        return None, f"export-credentials field Expiration is unusable: {e}"
+        return other_failure(f"export-credentials field Expiration is unusable: {e}")
 
     return {
         "AccessKeyId": data["AccessKeyId"],
@@ -385,6 +425,9 @@ class ProfileCache:
         self.profile = profile
         self.creds = None
         self.last_mint_attempt = None
+        # What a 500 says while no mint has failed yet (a request inside the
+        # throttle of a mint that succeeded, after its credentials expired).
+        self.last_failure = MintFailure.OTHER
 
     def usable(self):
         """The cached credentials while they have not expired, else None."""
@@ -417,8 +460,10 @@ class ProfileCache:
         log(f"{self.profile}: minting credentials")
         creds, err = export_credentials(self.profile)
         if err:
-            log(f"{self.profile}: mint failed: {err}")
+            log(f"{self.profile}: mint failed: {err.text}")
+            self.last_failure = err.kind
             return
+        self.last_failure = MintFailure.OTHER
         self.creds = creds
         log(f"{self.profile}: minted, expires {creds['Expiration']}")
 
@@ -431,13 +476,24 @@ class UnixHTTPServer(socketserver.UnixStreamServer):
         log(f"request handler crashed: {traceback.format_exc()}")
 
 
-# The 500 body the guest sees. Everything that could carry detail (aws
-# stderr, host paths, account ids) stays in broker.log.
-def mint_failed_body(profile):
-    return (
-        f"mint failed: run `aws sso login --profile {profile}` on the host; "
-        "the detail is in broker.log\n"
-    )
+# The 500 body the guest sees, one per kind of failure. Everything that could
+# carry detail (aws stderr, host paths, account ids) stays in broker.log.
+MINT_FAILED_BODIES = {
+    MintFailure.SSO_LOGIN: (
+        "the host's SSO session expired: run `aws sso login --profile {profile}` "
+        "on the host\n"
+    ),
+    MintFailure.DENIED: (
+        "AWS denied profile {profile}'s role to your SSO user; the host's `aws` "
+        "fails the same way. Ask your AWS admin for access, or use another profile\n"
+    ),
+    MintFailure.OTHER: "mint failed; the detail is in broker.log on the host\n",
+}
+assert set(MINT_FAILED_BODIES) == set(MintFailure)
+
+
+def mint_failed_body(profile, kind):
+    return MINT_FAILED_BODIES[kind].format(profile=profile)
 
 
 REQUEST_FAILED_BODY = "request failed; the detail is in broker.log\n"
@@ -625,7 +681,8 @@ class GuestHandler(HealthHandler):
         if creds is None:
             # The mint's own failure line already says why.
             return text_reply(
-                HTTPStatus.INTERNAL_SERVER_ERROR, mint_failed_body(profile)
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                mint_failed_body(profile, cache.last_failure),
             )
         return json_reply(
             HTTPStatus.OK, {"Version": CREDENTIAL_PROCESS_VERSION, **creds}

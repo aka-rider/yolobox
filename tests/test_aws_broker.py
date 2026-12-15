@@ -45,6 +45,22 @@ from yolobox_cli import common  # noqa: E402
 HAS_PID_WATCH = hasattr(select, "kqueue") or hasattr(os, "pidfd_open")
 # ServedBroker replaces broker.log with a mock; these keep the real writer.
 REAL_LOG = broker.log
+SSO_EXPIRED_STDERR = (
+    "aws: [ERROR]: Error when retrieving token from sso: "
+    "Token has expired and refresh failed"
+)
+DENIED_STDERR = (
+    "aws: [ERROR]: An error occurred (ForbiddenException) when calling the "
+    "GetRoleCredentials operation: No access"
+)
+SSO_BODY = (
+    "the host's SSO session expired: run `aws sso login --profile dev` on the host\n"
+)
+DENIED_BODY = (
+    "AWS denied profile dev's role to your SSO user; the host's `aws` fails the "
+    "same way. Ask your AWS admin for access, or use another profile\n"
+)
+OTHER_BODY = "mint failed; the detail is in broker.log on the host\n"
 
 
 def expires_in(seconds):
@@ -246,7 +262,7 @@ class TestExportCredentials(unittest.TestCase):
             with mock.patch.object(broker, "run_aws", side_effect=timed_out):
                 creds, err = broker.export_credentials("dev")
         self.assertIsNone(creds)
-        self.assertIn("timed out after 7s", err)
+        self.assertIn("timed out after 7s", err.text)
 
     def test_the_cli_never_gets_the_brokers_stdin(self):
         with tempfile.TemporaryDirectory() as bindir:
@@ -286,14 +302,14 @@ class TestExportCredentials(unittest.TestCase):
         del data["AccessKeyId"]
         creds, err = self.run_export(aws_result(json.dumps(data)))
         self.assertIsNone(creds)
-        self.assertIn("AccessKeyId", err)
+        self.assertIn("AccessKeyId", err.text)
 
     def test_long_lived_keys_are_refused(self):
         data = json.loads(process_json())
         del data["SessionToken"]
         creds, err = self.run_export(aws_result(json.dumps(data)))
         self.assertIsNone(creds)
-        self.assertIn("long-lived", err)
+        self.assertIn("long-lived", err.text)
 
     def test_non_object_json_is_an_error(self):
         for text in ["[]", "null", '"x"', "3", "not json", ""]:
@@ -318,13 +334,13 @@ class TestExportCredentials(unittest.TestCase):
                 creds, err = self.run_export(result)
                 self.assertIsNone(creds)
                 for secret in ["s3cr3t-value", "token-value", "AKIAEXAMPLE"]:
-                    self.assertNotIn(secret, err)
+                    self.assertNotIn(secret, err.text)
 
     def test_a_failure_without_stderr_says_how_much_stdout_there_was(self):
         _, err = self.run_export(aws_result("12345", returncode=1))
-        self.assertIn("exit 1", err)
-        self.assertIn("5 bytes of stdout", err)
-        self.assertNotIn("12345", err)
+        self.assertIn("exit 1", err.text)
+        self.assertIn("5 bytes of stdout", err.text)
+        self.assertNotIn("12345", err.text)
 
 
 # A stand-in for `aws` that hangs, with a grandchild that holds the FIFO named
@@ -377,7 +393,7 @@ class TestMintTimeoutEndsTheWholeProcessGroup(MintGrandchild):
             ):
                 creds, err = broker.export_credentials("dev")
         self.assertIsNone(creds)
-        self.assertIn("timed out", err)
+        self.assertIn("timed out", err.text)
         self.assert_grandchild_dead()
         self.assertIsNone(broker.mint_in_flight)
 
@@ -391,13 +407,13 @@ class TestMintOutputThatIsNotUtf8(unittest.TestCase):
         ):
             creds, err = broker.export_credentials("dev")
         self.assertIsNone(creds)
-        self.assertIn("bad �� byte", err)
+        self.assertIn("bad �� byte", err.text)
 
     def test_a_success_with_non_utf8_output_is_an_error_not_an_exception(self):
         with mock.patch.object(broker, "run_aws", return_value=aws_result(b"\xff\xfe")):
             creds, err = broker.export_credentials("dev")
         self.assertIsNone(creds)
-        self.assertIn("unparseable", err)
+        self.assertIn("unparseable", err.text)
 
     def test_the_remint_throttle_still_counts_a_mint_that_printed_non_utf8(self):
         cache = broker.ProfileCache("dev")
@@ -1069,7 +1085,7 @@ class TestServedRequests(ServedBroker):
         self.aws(aws_result(process_json(Expiration=None)))
         status, body = self.get("/creds/dev")
         self.assertEqual(status, 500)
-        self.assertIn("aws sso login --profile dev", body)
+        self.assertEqual(body, OTHER_BODY)
 
     def test_missing_session_token_is_a_clean_500(self):
         data = json.loads(process_json())
@@ -1077,18 +1093,92 @@ class TestServedRequests(ServedBroker):
         self.aws(aws_result(json.dumps(data)))
         status, body = self.get("/creds/dev")
         self.assertEqual(status, 500)
-        self.assertIn("aws sso login --profile dev", body)
+        self.assertEqual(body, OTHER_BODY)
+
+    def test_an_expired_sso_session_tells_the_guest_to_log_in_on_the_host(self):
+        self.aws(aws_result(returncode=255, stderr=SSO_EXPIRED_STDERR))
+        self.assertEqual(self.get("/creds/dev"), (500, SSO_BODY))
+
+    def test_a_denied_role_tells_the_guest_it_is_no_login_problem(self):
+        self.aws(aws_result(returncode=255, stderr=DENIED_STDERR))
+        self.assertEqual(self.get("/creds/dev"), (500, DENIED_BODY))
+
+    def test_each_wording_of_an_expired_login_gets_the_sso_body(self):
+        for wording in [
+            "Token has expired",
+            "refresh failed",
+            "Error loading SSO Token: Token for dev does not exist",
+            "The SSO session associated with this profile has expired or is invalid",
+        ]:
+            with self.subTest(wording=wording):
+                self.caches["dev"].last_mint_attempt = None
+                self.aws(aws_result(returncode=255, stderr=f"aws: [ERROR]: {wording}"))
+                self.assertEqual(self.get("/creds/dev"), (500, SSO_BODY))
+
+    def test_each_wording_of_a_denial_gets_the_denied_body(self):
+        for wording in ["ForbiddenException", "AccessDenied", "UnauthorizedException"]:
+            with self.subTest(wording=wording):
+                self.caches["dev"].last_mint_attempt = None
+                self.aws(aws_result(returncode=255, stderr=f"aws: [ERROR]: {wording}"))
+                self.assertEqual(self.get("/creds/dev"), (500, DENIED_BODY))
+
+    def test_an_unrecognised_failure_points_at_the_log(self):
+        self.aws(aws_result(returncode=255, stderr="aws: [ERROR]: kaboom"))
+        self.assertEqual(self.get("/creds/dev"), (500, OTHER_BODY))
+
+    def test_a_request_in_the_throttle_after_a_success_expired_gets_the_other_body(
+        self,
+    ):
+        self.aws(aws_result(process_json(Expiration="2000-01-01T00:00:00Z")))
+        self.get("/creds/dev")
+        self.assertEqual(self.get("/creds/dev"), (500, OTHER_BODY))
+
+    def test_a_success_after_a_denial_is_not_remembered_as_one(self):
+        self.aws(
+            aws_result(returncode=255, stderr=DENIED_STDERR),
+            aws_result(process_json(Expiration="2000-01-01T00:00:00Z")),
+        )
+        self.assertEqual(self.get("/creds/dev"), (500, DENIED_BODY))
+        self.caches["dev"].last_mint_attempt = None
+        self.assertEqual(self.get("/creds/dev"), (500, OTHER_BODY))
 
     def test_500_body_leaks_no_aws_detail_but_the_log_has_it(self):
-        stderr = "AccessDenied for arn:aws:iam::123456789012:role/x at /Users/user/.aws/sso/cache/abc.json"
-        self.aws(aws_result(returncode=255, stderr=stderr))
-        status, body = self.get("/creds/dev")
-        self.assertEqual(status, 500)
-        for leaked in ["123456789012", "/Users/user", "AccessDenied", "arn:aws"]:
-            self.assertNotIn(leaked, body)
-        self.assertIn("aws sso login --profile dev", body)
-        self.assertIn("broker.log", body)
-        self.assertIn("123456789012", self.logged())
+        detail = "for arn:aws:iam::123456789012:role/x at /Users/user/.aws/sso/cache/abc.json"
+        for stderr in [
+            f"Token has expired {detail}",
+            f"AccessDenied {detail}",
+            f"kaboom {detail}",
+        ]:
+            with self.subTest(stderr=stderr):
+                self.log.reset_mock()
+                self.caches["dev"].last_mint_attempt = None
+                self.aws(aws_result(returncode=255, stderr=stderr))
+                status, body = self.get("/creds/dev")
+                self.assertEqual(status, 500)
+                for leaked in [
+                    "123456789012",
+                    "/Users/user",
+                    "AccessDenied",
+                    "Token has expired",
+                    "arn:aws",
+                    "kaboom",
+                ]:
+                    self.assertNotIn(leaked, body)
+                self.assertIn("123456789012", self.logged())
+
+    def test_every_broker_log_line_starts_with_a_utc_timestamp(self):
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            REAL_LOG("hello")
+        self.assertRegex(
+            stderr.getvalue(), r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ hello\n\Z"
+        )
+
+    def test_every_broker_log_line_starts_with_a_utc_timestamp(self):
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            REAL_LOG("hello")
+        self.assertRegex(
+            stderr.getvalue(), r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ hello\n\Z"
+        )
 
     def test_every_broker_log_line_starts_with_a_utc_timestamp(self):
         with contextlib.redirect_stderr(io.StringIO()) as stderr:
