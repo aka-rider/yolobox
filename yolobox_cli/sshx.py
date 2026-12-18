@@ -383,7 +383,52 @@ def reverse_forwards() -> List[Tuple[str, str]]:
     ]
 
 
-def operator_master(within: Optional[float] = None) -> bool:
+# What `ssh -O cancel` prints for a forward its master does not carry, as a
+# master that git or an editor opened. ssh exits 0 then too.
+CANCEL_NOT_CARRIED = (
+    "mux_client_forward: forwarding request failed: port not forwarded",
+    "muxclient: master cancel forward request failed",
+)
+
+
+def cancel_refusal(spec: str, deadline: Optional[float]) -> Optional[str]:
+    """Cancels the master's forward `spec`, so that asking for it again binds
+    it anew. None when it is cancelled or the master carried none; otherwise
+    why not: a failed ssh, or an answer yo cannot read."""
+    argv = control_argv(OPERATOR, "cancel", "-R", spec)
+    completed = proc.run(argv, timeout=proc.seconds_left(deadline))
+    if completed.returncode != 0:
+        return proc.failed_message(
+            shlex.join(argv), completed.returncode, proc.failure_detail(completed)
+        )
+    said = tuple(line.strip() for line in completed.stderr.splitlines() if line.strip())
+    if said not in ((), CANCEL_NOT_CARRIED):
+        return "%s gave an answer yo cannot read%s" % (
+            shlex.join(argv),
+            proc.said_suffix(" ".join(said)),
+        )
+    return None
+
+
+def forward_refusal(
+    spec: str, deadline: Optional[float], take_over: bool
+) -> Optional[str]:
+    """Asks the operator's master for the forward `spec`, cancelling it first
+    when `take_over`. None when the master carries it, else why not."""
+    if take_over:
+        refusal = cancel_refusal(spec, deadline)
+        if refusal is not None:
+            return refusal
+    argv = control_argv(OPERATOR, "forward", "-R", spec)
+    completed = proc.run(argv, timeout=proc.seconds_left(deadline))
+    if completed.returncode != 0:
+        return proc.failed_message(
+            shlex.join(argv), completed.returncode, proc.failure_detail(completed)
+        )
+    return None
+
+
+def operator_master(within: Optional[float] = None, *, take_over: bool = False) -> bool:
     """The one place the operator's ssh master is opened and its forwards are
     declared: after it the master answers and carries both reverse forwards.
     True when the box is bootstrapped. A box not bootstrapped yet has no
@@ -396,9 +441,14 @@ def operator_master(within: Optional[float] = None) -> bool:
     the step that declares the forwards. Both forwards are then declared every
     time, whoever opened the master (git, an editor, a bare ssh): a master that
     already carries a forward answers success and sends nothing to the guest.
-    The guest's sshd runs with StreamLocalBindUnlink, so a forward replaces a
-    socket a dead master left. A forward that is refused does not keep the
-    other from being asked for; one error then names each refused.
+    So a session of another device that bound the same guest socket since
+    keeps it, and only `take_over` (`yo up`, `yo bootstrap`) cancels each
+    forward first, so that its bind is new and, the guest's sshd running with
+    StreamLocalBindUnlink, wins the socket back. The hook and the session
+    commands never take over, or two devices would fight over the sockets on
+    every ssh. The same StreamLocalBindUnlink replaces a socket a dead master
+    left. A forward that is refused does not keep the other from being asked
+    for; one error then names each refused.
 
     With `within`, ssh gives up dialling after SSH_CONNECT_TIMEOUT_SECONDS, and
     the whole of it ends within that many seconds (RunTimeout): a master whose
@@ -419,12 +469,8 @@ def operator_master(within: Optional[float] = None) -> bool:
         return False
     refused = []
     for name, spec in reverse_forwards():
-        argv = control_argv(OPERATOR, "forward", "-R", spec)
-        completed = proc.run(argv, timeout=proc.seconds_left(deadline))
-        if completed.returncode != 0:
-            failure = proc.failed_message(
-                shlex.join(argv), completed.returncode, proc.failure_detail(completed)
-            )
+        failure = forward_refusal(spec, deadline, take_over)
+        if failure is not None:
             refused.append("the %s forward: %s" % (name, failure))
     if refused:
         raise YoError("; ".join(refused))

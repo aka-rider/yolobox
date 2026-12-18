@@ -268,7 +268,7 @@ def stop_broker(pid: int) -> None:
 
 def start_aws_broker(watch_pid: int, allowed_names: Sequence[str]) -> None:
     proc.private_dir(state.aws_broker_dir())
-    log_path = os.path.join(state.aws_broker_dir(), "broker.log")
+    log_path = state.aws_broker_log()
     # The previous broker's log is kept one generation: it holds why that
     # broker was replaced, and a fresh start must not erase that evidence.
     try:

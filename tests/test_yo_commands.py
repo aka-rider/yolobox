@@ -2027,7 +2027,7 @@ class TestVmServices(unittest.TestCase):
         self.assertIn("its probe exited 7", raised.message)
         self.assertNotIn("1password", raised.message)
 
-    def test_both_forwards_down_are_one_error_naming_both_and_the_remedy(self):
+    def test_both_forwards_down_are_one_error_naming_both_and_their_host_ends(self):
         raised, order = self.vm_services(
             True,
             {"1password": "its probe exited 2", "aws-broker": "its probe exited 7"},
@@ -2035,10 +2035,14 @@ class TestVmServices(unittest.TestCase):
         self.assertIsInstance(raised, yo.YoError)
         self.assertEqual(order[-2:], ["probe 1password", "probe aws-broker"])
         self.assertIn(
-            "the 1password guest forward is down (its probe exited 2)", raised.message
+            "the 1password guest forward is down (its probe exited 2) — its host end "
+            "is the 1Password agent at %s" % yo.LIMA.op_sock(),
+            raised.message,
         )
         self.assertIn(
-            "the aws-broker guest forward is down (its probe exited 7)", raised.message
+            "the aws-broker guest forward is down (its probe exited 7) — its host end "
+            "is the AWS broker, whose log is %s" % yo.state.aws_broker_log(),
+            raised.message,
         )
         self.assertTrue(raised.message.endswith("restore with: yo up"), raised.message)
         self.assertEqual(raised.message.count("yo up"), 1, raised.message)
@@ -2064,7 +2068,13 @@ class FakeOperatorSsh:
     check` finds a master once a mux session opened one, `-O forward` is
     accepted by a live master, and a session says what the box's stamp and
     the guest's commands do. `forwards` holds the `-O forward` argv a live
-    master took, and is emptied when the master dies."""
+    master took, and is emptied when the master dies. `-O cancel` drops a
+    forward it carries and says `port not forwarded` of one it does not.
+    `owners` says whose bind holds each guest socket, `THIS` device's or
+    another's (`bound_by_another_device`): a bind that a master only answers
+    with success changes none."""
+
+    THIS, OTHER = "this device", "another device"
 
     CLOSED = "ssh: connect to host 127.0.0.1 port 60022: Connection refused\r\n"
 
@@ -2077,6 +2087,11 @@ class FakeOperatorSsh:
         self.refuse_forwards = False
         # The guest sockets whose forward a live master refuses.
         self.refused_guest_socks = ()
+        # What a live master answers `-O cancel` instead: (code, stderr).
+        self.cancel_says = None
+        # The `-O cancel` argv asked, in order.
+        self.cancels = []
+        self.owners = {}
         # The `timeout` each call was given, in the order of `calls`.
         self.timeouts = []
         # A master whose box is paused: a call through it answers nothing,
@@ -2096,6 +2111,15 @@ class FakeOperatorSsh:
         """The master ends: its socket goes, and the forwards with it."""
         self.master_up = False
         self.forwards.clear()
+
+    def bound_by_another_device(self, guest_sock):
+        """A session of another device binds `guest_sock` on the box: the
+        guest's sshd replaces ours, while our master still carries the forward."""
+        self.owners[guest_sock] = self.OTHER
+
+    @staticmethod
+    def guest_sock_of(spec):
+        return spec[1:].split("]", 1)[0]
 
     def socket(self):
         return yo.state.operator_control_path()
@@ -2135,9 +2159,11 @@ class FakeOperatorSsh:
             return subprocess.CompletedProcess(
                 argv, 0, "", "Master running (pid=4242)\r\n"
             )
-        assert action == "forward", argv
         spec = argv[argv.index("-R") + 1]
-        refused = spec[1:].split("]", 1)[0] in self.refused_guest_socks
+        if action == "cancel":
+            return self.cancel(argv, spec)
+        assert action == "forward", argv
+        refused = self.guest_sock_of(spec) in self.refused_guest_socks
         if not self.master_up or self.refuse_forwards or refused:
             return subprocess.CompletedProcess(
                 argv, yo.SSH_UNREACHABLE, "", "mux_client_forward: forwarding failed\n"
@@ -2146,6 +2172,20 @@ class FakeOperatorSsh:
         # carries it once.
         if spec not in self.specs():
             self.forwards.append(argv)
+            self.owners[self.guest_sock_of(spec)] = self.THIS
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    def cancel(self, argv, spec):
+        self.cancels.append(argv)
+        if self.cancel_says is not None:
+            code, said = self.cancel_says
+            return subprocess.CompletedProcess(argv, code, "", said)
+        carried = [forward for forward in self.forwards if spec in forward]
+        if not self.master_up or not carried:
+            said = "\n".join(yo.sshx.CANCEL_NOT_CARRIED) + "\n"
+            return subprocess.CompletedProcess(argv, 0, "", said)
+        self.forwards.remove(carried[0])
+        self.owners.pop(self.guest_sock_of(spec), None)
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     def login(self, argv):
@@ -2307,6 +2347,80 @@ class TestOperatorMaster(FakeHome):
         self.assertEqual(self.ssh.forwards, [])
         self.assertEqual([a for a in self.ssh.calls if "-O" in a], [])
 
+    def actions(self):
+        """(action, -R spec) of every `ssh -O` that touched a forward, in order."""
+        return [
+            (argv[argv.index("-O") + 1], argv[argv.index("-R") + 1])
+            for argv in self.ssh.calls
+            if "-O" in argv and "-R" in argv
+        ]
+
+    def test_a_takeover_cancels_each_forward_then_binds_it_after_the_login(self):
+        yo.sshx.operator_master(take_over=True)
+        op, broker = wanted_specs()
+        self.assertEqual(
+            self.actions(),
+            [("cancel", op), ("forward", op), ("cancel", broker), ("forward", broker)],
+        )
+        (opener,) = self.ssh.logins()
+        self.assertLess(
+            self.ssh.calls.index(opener), self.ssh.calls.index(self.ssh.cancels[0])
+        )
+        self.assertEqual(self.ssh.specs(), wanted_specs())
+
+    def test_a_takeover_takes_a_guest_socket_back_that_another_device_bound(self):
+        yo.sshx.operator_master()
+        op_guest = yo.OP_GUEST_SOCK
+        self.ssh.bound_by_another_device(op_guest)
+        yo.sshx.operator_master()
+        self.assertEqual(self.ssh.owners[op_guest], self.ssh.OTHER)
+        yo.sshx.operator_master(take_over=True)
+        self.assertEqual(self.ssh.owners[op_guest], self.ssh.THIS)
+        self.assertEqual(self.ssh.specs(), wanted_specs())
+
+    def test_a_takeover_of_a_master_that_carries_no_forward_binds_both(self):
+        # A master git or an editor opened: ssh says so and exits 0.
+        self.ssh.master_up = True
+        yo.sshx.operator_master(take_over=True)
+        self.assertEqual(self.ssh.specs(), wanted_specs())
+        self.assertEqual(len(self.ssh.cancels), 2)
+
+    def test_no_declaration_but_a_takeover_cancels_anything(self):
+        yo.sshx.operator_master()
+        yo.sshx.operator_master(within=30)
+        yo.sshx.ssh_run(yo.OPERATOR, ["true"], mux=True)
+        yo.sshx.ssh_run(yo.AGENT, ["true"], mux=True)
+        with mock.patch.object(yo.state, "box_lock"):
+            yo.forwards.ensure_forwards()
+        self.assertEqual(self.ssh.cancels, [])
+
+    def test_a_cancel_yo_cannot_read_refuses_that_forward_and_not_the_other(self):
+        for said in (
+            "lizard",
+            # Half of the not-carried answer is not that answer.
+            yo.sshx.CANCEL_NOT_CARRIED[0],
+            "port not forwarded",
+        ):
+            with self.subTest(said=said):
+                self.ssh.die()
+                self.ssh.cancels.clear()
+                self.ssh.cancel_says = (0, said)
+                with self.assertRaises(yo.YoError) as caught:
+                    yo.sshx.operator_master(take_over=True)
+                message = caught.exception.message
+                self.assertIn("the 1Password forward: ", message)
+                self.assertIn("the AWS broker forward: ", message)
+                self.assertIn(said, message)
+                self.assertEqual(self.ssh.forwards, [])
+                self.assertEqual(len(self.ssh.cancels), 2)
+
+    def test_a_cancel_that_fails_refuses_that_forward_with_its_exit_code(self):
+        self.ssh.cancel_says = (255, "Control socket connect(lizard): refused")
+        with self.assertRaises(yo.YoError) as caught:
+            yo.sshx.operator_master(take_over=True)
+        self.assertIn("exit 255", caught.exception.message)
+        self.assertEqual(self.ssh.forwards, [])
+
 
 class TestEveryCommandThatOpensTheOperatorMasterDeclaresTheForwards(FakeHome):
     """The master is opened by whichever command logs in first, so each does
@@ -2376,6 +2490,26 @@ class TestEveryCommandThatOpensTheOperatorMasterDeclaresTheForwards(FakeHome):
                 self.assertLess(
                     self.ssh.calls.index(login), self.ssh.calls.index(first)
                 )
+
+    def test_only_up_and_bootstrap_take_the_guest_sockets_over(self):
+        taking = {"gc": False, "ssh_command": False, "up": True}
+        for command, takes in taking.items():
+            with self.subTest(command=command):
+                self.ssh.die()
+                self.ssh.cancels.clear()
+                getattr(self, command)()
+                self.assertEqual(len(self.ssh.cancels) > 0, takes)
+
+    def test_the_end_of_a_bootstrap_takes_the_guest_sockets_over(self):
+        with (
+            mock.patch.object(
+                yo.sshconfig, "ensure_ssh_config_include", return_value=True
+            ),
+            mock.patch.object(yo.guest, "ensure_guest_known_hosts", return_value=[]),
+            mock.patch.object(yo.forwards, "ensure_herdr_machine"),
+        ):
+            locked(yo, yo.vm.register_box)
+        self.assertEqual(len(self.ssh.cancels), 2)
 
 
 # What ssh prints for a host key that is not the pinned one, as the initrd's

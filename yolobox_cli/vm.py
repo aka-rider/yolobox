@@ -135,7 +135,7 @@ def bring_up(
     if run_services:
         # The seed image is up and waits for its bootstrap, so that is said
         # and nothing is served; a bootstrapped box must serve the agent.
-        if sshx.operator_master():
+        if sshx.operator_master(take_over=True):
             problem = sshx.broken_agent_login()
             if problem is not None:
                 raise YoError(problem)
@@ -526,7 +526,7 @@ def register_box(held: state.HeldBox) -> List[str]:
     forwards.ensure_herdr_machine(held, include_present)
 
     sshx.require_agent_account()
-    sshx.operator_master()
+    sshx.operator_master(take_over=True)
     forwards.vm_services()
     return pin
 

@@ -192,6 +192,8 @@ class ReverseForward:
     unit: str
     probe: Tuple[str, ...]
     judge: Callable[[subprocess.CompletedProcess], ForwardVerdict]
+    # Where a forward that is down shows why: what answers at the host's end.
+    host_end: str
 
 
 # `ssh-add -l` with SIGPIPE ignored, so a dead forward is ssh-add's own exit 1,
@@ -200,7 +202,13 @@ OP_PROBE = ("sh", "-c", "trap '' PIPE; exec ssh-add -l")
 
 
 def one_password_forward() -> ReverseForward:
-    return ReverseForward("1password", OP_AGENT_PROXY_UNIT, OP_PROBE, judge_op_agent)
+    return ReverseForward(
+        "1password",
+        OP_AGENT_PROXY_UNIT,
+        OP_PROBE,
+        judge_op_agent,
+        "the 1Password agent at %s" % state.driver().op_sock(),
+    )
 
 
 def op_forward() -> Optional[ReverseForward]:
@@ -223,6 +231,7 @@ def aws_broker_forward() -> ReverseForward:
             "http://broker/health",
         ),
         judge_aws_broker,
+        "the AWS broker, whose log is %s" % state.aws_broker_log(),
     )
 
 
@@ -265,8 +274,8 @@ def down_proxy_remedy(unit: str, path_load: subprocess.CompletedProcess) -> str:
 
 def require_forwards(batch: Sequence[ReverseForward]) -> None:
     """Probes every forward of `batch`, says each notice, then raises once,
-    naming each that is down with what its probe said, and what brings it
-    back (down_proxy_remedy), each remedy once."""
+    naming each that is down with what its probe said and its host end to look
+    at, and what brings it back (down_proxy_remedy), each remedy once."""
     down = []
     remedies: List[str] = []
     for forward in batch:
@@ -275,7 +284,8 @@ def require_forwards(batch: Sequence[ReverseForward]) -> None:
             ui.err("yo: %s" % verdict.notice)
         if verdict.failure is not None:
             down.append(
-                "the %s guest forward is down (%s)" % (forward.name, verdict.failure)
+                "the %s guest forward is down (%s) — its host end is %s"
+                % (forward.name, verdict.failure, forward.host_end)
             )
             remedy = down_proxy_remedy(forward.unit, path_unit_load(forward.unit))
             if remedy not in remedies:

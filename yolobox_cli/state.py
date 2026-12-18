@@ -228,6 +228,11 @@ def aws_broker_sock() -> str:
     return os.path.join(instance_dir(), AWS_BROKER_SOCK)
 
 
+def aws_broker_log() -> str:
+    """The running broker's log; the previous broker's is beside it, `.1`."""
+    return os.path.join(aws_broker_dir(), "broker.log")
+
+
 def aws_broker_ctl_sock() -> str:
     """The broker's host-only socket, for yo's /health. Never forwarded."""
     return os.path.join(instance_dir(), AWS_BROKER_CTL_SOCK)
