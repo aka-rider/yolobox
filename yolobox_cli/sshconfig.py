@@ -123,6 +123,9 @@ def host_block(host: str, facts: SshFacts, user: str, control_path: str) -> List
         "  Hostname %s" % facts.host,
         "  Port %d" % facts.port,
         "  User %s" % user,
+        # A user's own Host block for this alias must not reroute the roles.
+        "  ProxyJump none",
+        "  ProxyCommand none",
         "  IdentityFile %s" % quoted(facts.identity_file),
         "  IdentityAgent %s" % quoted(facts.identity_agent),
         "  IdentitiesOnly yes",

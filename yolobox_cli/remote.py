@@ -9,7 +9,6 @@ box's host."""
 from __future__ import annotations
 
 import os
-import re
 import socket
 import urllib.parse
 from typing import List, NamedTuple, Optional
@@ -29,17 +28,6 @@ DEFAULT_SSH_PORT = 22
 
 # The file in the instance directory that makes it a remote box: its address.
 RECORD = "remote"
-
-# What an address may be made of: printable ASCII without a space. urlsplit
-# silently drops a tab, a carriage return and a line feed, so a value that
-# holds one would name another host than the one typed.
-ADDRESS_RE = re.compile(r"[\x21-\x7e]+")
-
-# A DNS name in lower case, as urlsplit hands a host over: labels of letters,
-# digits and inner '-', joined by single dots.
-HOST_RE = re.compile(
-    r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*"
-)
 
 
 class Address(NamedTuple):
@@ -64,7 +52,9 @@ def parse(text: str) -> Address:
     def refused(why: str) -> YoError:
         return YoError("%r is not the address of a box (%s): %s" % (text, FORM, why))
 
-    if not ADDRESS_RE.fullmatch(text):
+    # urlsplit silently drops a tab, a carriage return and a line feed, so a
+    # value that holds one would name another host than the one typed.
+    if not text or not (text.isascii() and text.isprintable()) or " " in text:
         raise refused("it may hold only printable ASCII characters, and no space")
     try:
         parts = urllib.parse.urlsplit(text)
@@ -85,8 +75,13 @@ def parse(text: str) -> Address:
             "the user must match %s, as the operator's account in the box does"
             % config.OPERATOR_ACCOUNT_RE.pattern
         )
+    if user == config.AGENT_USER:
+        raise refused(
+            "the user %r is the box's agent account; give the operator's account "
+            "on that host, as in ssh://<operator>@<host>" % user
+        )
     host = parts.hostname
-    if not host or not HOST_RE.fullmatch(host):
+    if not host or not is_dns_name(host):
         raise refused("the host must be a DNS name")
     if is_ip_address(host):
         raise refused("an IP address would give the box no name; use a DNS name")
@@ -107,6 +102,18 @@ def is_ip_address(host: str) -> bool:
     except OSError:
         return False
     return True
+
+
+def is_dns_name(host: str) -> bool:
+    """Whether `host`, as urlsplit hands it over in lower case, is a DNS name:
+    labels of ASCII letters, digits and inner '-', joined by single dots."""
+    return all(
+        label.isascii()
+        and label.replace("-", "").isalnum()
+        and not label.startswith("-")
+        and not label.endswith("-")
+        for label in host.split(".")
+    )
 
 
 def spelled(address: Address) -> str:

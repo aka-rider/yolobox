@@ -417,6 +417,30 @@ class TestSshConfig(RemoteCase):
                     yo.sshconfig.written_endpoint(), yo.SshAddress(HOST, port)
                 )
 
+    def test_a_proxy_in_the_users_own_config_for_the_alias_does_not_reroute_yos_roles(
+        self,
+    ):
+        self.written(URL)
+        config = os.path.join(self.home, "stale.ssh.config")
+        Path(config).write_text(
+            "Include %s\n\nHost kiln lima-kiln\n  Hostname 127.0.0.1\n  Port 2222\n"
+            "  ProxyJump stale-jump\n  ProxyCommand nc %%h %%p\n"
+            % yo.state.user_ssh_cfg()
+        )
+        for alias in ("kiln", "lima-kiln"):
+            with self.subTest(alias=alias):
+                resolved = subprocess.run(
+                    ["ssh", "-F", config, "-G", alias],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                ).stdout.splitlines()
+                keywords = dict(line.split(" ", 1) for line in resolved)
+                self.assertEqual(keywords["hostname"], HOST)
+                self.assertEqual(keywords["port"], "2222")
+                self.assertNotIn("proxyjump", keywords)
+                self.assertNotIn("proxycommand", keywords)
+
     def test_the_included_file_starts_with_the_hook_naming_the_derived_name(self):
         self.written(URL)
         hook = Path(yo.state.user_ssh_cfg()).read_text().splitlines()[0]
@@ -635,8 +659,8 @@ class TestWhatOnlyTheHostDoes(RemoteCase):
         self,
     ):
         code, _, err = run(["-m", "ssh://agent@%s" % HOST, "destroy"])
-        self.assertEqual(code, 1)
-        self.assertIn("which is the box's agent account", err)
+        self.assertEqual(code, 2)
+        self.assertIn("the user 'agent' is the box's agent account", err)
         self.assertFalse(os.path.exists(self.instance()))
 
 
