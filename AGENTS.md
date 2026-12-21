@@ -265,9 +265,9 @@ Network:
 - `ss -e` prints `ino:` for every socket and `uid:` only for an owner that is not root (iproute2's `sock_details`), so a listener line with its `ino:` and no `uid:` is root's.
 - In the Linux host table, `meta skuid` does not match a packet without a full socket (neighbour discovery, MLD, IGMP, kernel NFS, WireGuard), which is why the rule is a positive match on `yolobox-vm`.
 - `dig` exits 0 on an ICMP unreachable, so a DNS probe must read the answer, not the exit code.
-- gvproxy, Lima's gateway, answers some DNS questions itself (`. NS`), while a name it must forward to the host can time out. Hence the gateway probe resolves a real name.
-- The guest resolves through the gateway, so `yolobox-guest status` probes egress at an address (`https://1.1.1.1`): a probe by name would read a dead gateway DNS as dead egress.
-- `yolobox-guest status` prints `internet=` as `ok` (curl got an HTTP status), `dead` (curl's exit 7, could not connect, or 28, timed out) or `unknown: ` and curl's words, and `gateway_dns=` as `ok` (an address came back), `dead` (no address, or dig's own no-reply line) or `unknown: ` and dig's words. A no-reply line starts `;;` and says `timed out`, `no servers could be reached`, `connection refused` or `unreachable`, in any case: bind 9.18 and later print `;; communications error to 192.168.5.2#53: connection refused` and `host unreachable`, the egress table's ICMP answer.
+- gvproxy, Lima's gateway, answers some DNS questions itself (`. NS`), while a name it must forward to the host can time out. Hence the DNS probe resolves a real name.
+- The guest resolves through its configured resolver (`resolv.conf`, the gateway on a public box), so `yolobox-guest status` probes egress at an address (`https://1.1.1.1`): a probe by name would read a dead resolver as dead egress. The DNS probe runs `dig` with no server named, so it asks that same resolver, whatever a private module sets.
+- `yolobox-guest status` prints `internet=` as `ok` (curl got an HTTP status), `dead` (curl's exit 7, could not connect, or 28, timed out) or `unknown: ` and curl's words, and `dns=` as `ok` (an address came back), `dead` (no address, or dig's own no-reply line) or `unknown: ` and dig's words. A no-reply line starts `;;` and says `timed out`, `no servers could be reached`, `connection refused` or `unreachable`, in any case: bind 9.18 and later print `;; communications error to 192.168.5.2#53: connection refused` and `host unreachable`, the egress table's ICMP answer.
 
 The host CLI and the broker:
 

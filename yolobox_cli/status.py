@@ -154,40 +154,37 @@ def fstype_line(fstype: str) -> StatusLine:
     )
 
 
-def network_line(
-    internet_ok: bool, gateway_ok: bool, rootdisk_full: bool
-) -> StatusLine:
+def network_line(internet_ok: bool, dns_ok: bool, rootdisk_full: bool) -> StatusLine:
     if rootdisk_full:
         # A full root disk leaves dhcpcd unable to write resolv.conf, which
         # looks like a dead network or a VPN; name the real cause instead.
         return StatusLine(
             "network: WARNING the guest's root disk is full, so name resolution "
             "can fail (dhcpcd cannot write resolv.conf); the probes saw egress %s "
-            "and the gateway %s — free space with `%s`"
+            "and DNS %s — free space with `%s`"
             % (
                 "ok" if internet_ok else "dead",
-                "ok" if gateway_ok else "dead",
+                "ok" if dns_ok else "dead",
                 state.yo_cmd("gc", "--yes"),
             ),
             True,
         )
-    if internet_ok and gateway_ok:
+    if internet_ok and dns_ok:
         return StatusLine("network: ok")
-    if gateway_ok:
+    if dns_ok:
         return StatusLine(
-            "network: WARNING guest egress is dead while the gateway resolves "
-            "names — "
+            "network: WARNING guest egress is dead while the box resolves names — "
             "a VPN on the host likely owns its default route",
             True,
         )
     if internet_ok:
         return StatusLine(
-            "network: WARNING the gateway resolves no name while egress works — "
-            "DNS through the gateway will fail; check the host's VPN or DNS filter",
+            "network: WARNING the box resolves no name while egress works — "
+            "check the host's VPN or DNS filter",
             True,
         )
     return StatusLine(
-        "network: WARNING the guest reaches neither the internet nor the gateway's DNS — "
+        "network: WARNING the guest reaches neither the internet nor name resolution — "
         "check %s's %s line and the host's VPN"
         % (state.box_cmd("status"), state.driver().name),
         True,
@@ -225,12 +222,10 @@ def guest_lines(
         if value:
             lines.append(line_of(value))
     internet = status.word("internet", "ok", "dead")
-    gateway = status.word("gateway_dns", "ok", "dead")
+    dns = status.word("dns", "ok", "dead")
     rootdisk = status.word("rootdisk", "ok", "full")
-    if internet and gateway and rootdisk:
-        lines.append(
-            network_line(internet == "ok", gateway == "ok", rootdisk == "full")
-        )
+    if internet and dns and rootdisk:
+        lines.append(network_line(internet == "ok", dns == "ok", rootdisk == "full"))
     rootfs = status.value("rootfs")
     if rootfs:
         lines.append(StatusLine("disk: guest %s" % rootfs))

@@ -676,7 +676,6 @@ class TestGcUserDeep(GuestScript):
 
 
 FAKE_DIG = """#!/bin/sh
-printf '%s\\n' "$@" > "$FAKE_DIG_ARGV"
 printf '%s' "$FAKE_DIG_OUT"
 exit "$FAKE_DIG_RC"
 """
@@ -689,6 +688,16 @@ exit "$FAKE_STAT_RC"
 
 # `dig +short NAME A` resolved: a CNAME on the way, then the address.
 DNS_REPLY = "lb.example.net.\n140.82.121.4\n"
+
+# A box whose resolver is not the gateway: dig asked with `@gateway` is refused
+# (the gateway's DNS is dead), and asked with no server it resolves.
+FAKE_DIG_GATEWAY_REFUSES = """#!/bin/sh
+case " $* " in
+*" @"*) printf ';; communications error to 192.168.5.2#53: connection refused\\n' ;;
+*) printf '%s' "$FAKE_DIG_OUT" ;;
+esac
+exit "$FAKE_DIG_RC"
+"""
 
 
 # `systemctl show -p ActiveState --value UNIT` answers the file FAKE_UNITS/UNIT.
@@ -733,7 +742,6 @@ class TestStatusBlock(GuestScript):
             ("df", FAKE_DF),
         ):
             self.fake(name, body)
-        self.dig_argv = self.tmp / "dig-argv"
         self.stamps = self.tmp / "stamps"
         self.stamps.mkdir()
         (self.stamps / "version").write_text("2.0.0\n")
@@ -751,7 +759,7 @@ class TestStatusBlock(GuestScript):
             version_stamp=str(self.stamps / "version"),
             flake_ref_stamp=str(self.stamps / "flake-ref"),
         )
-        self.env.update(FAKE_DIG_ARGV=str(self.dig_argv), FAKE_UNITS=str(self.units))
+        self.env.update(FAKE_UNITS=str(self.units))
 
     def set_unit(self, unit, state):
         (self.units / unit).write_text(state + "\n")
@@ -793,12 +801,21 @@ class TestStatusBlock(GuestScript):
         return dict(line.split("=", 1) for line in result.stdout.splitlines())
 
     def test_the_egress_probe_needs_no_name_resolved(self):
-        # The box resolves through the gateway, so a probe by name would read a
-        # dead gateway DNS as dead egress, and the two could never be told apart.
+        # The box resolves through its own resolver, so a probe by name would
+        # read a dead resolver as dead egress, and the two could never be told
+        # apart.
         self.fields(self.status())
         url = self.curl_argv.read_text().splitlines()[-1]
         host = urllib.parse.urlsplit(url).hostname
         ipaddress.ip_address(host)
+
+    def test_dns_is_read_from_the_boxs_resolver_so_a_refusing_gateway_is_not_dead(
+        self,
+    ):
+        # A private module points the box at its own resolver and the gateway
+        # refuses DNS: the box still resolves, so dns is ok.
+        self.fake("dig", FAKE_DIG_GATEWAY_REFUSES)
+        self.assertEqual(self.fields(self.status())["dns"], "ok")
 
     def test_a_healthy_box_reports_every_key(self):
         result = self.status()
@@ -816,11 +833,9 @@ class TestStatusBlock(GuestScript):
                 "rootfs_full": "no",
                 "rootdisk": "ok",
                 "internet": "ok",
-                "gateway_dns": "ok",
+                "dns": "ok",
             },
         )
-        argv = self.dig_argv.read_text().split("\n")
-        self.assertEqual(argv[-4:-1], ["@192.168.5.2", "github.com", "A"])
 
     def test_a_unit_state_is_reported_as_systemctl_says_it(self):
         self.set_unit("yolobox-egress", "failed")
@@ -864,13 +879,13 @@ class TestStatusBlock(GuestScript):
                 )
                 self.assertEqual(fields["rootfs_full"], word)
 
-    def test_a_gateway_that_answers_without_an_address_is_dead(self):
+    def test_a_resolver_that_answers_without_an_address_is_dead(self):
         # Lima's gateway answers some questions itself while a name it must
         # ask the host for can fail: only a resolved address proves lookups work.
         for out in ("", "lb.example.net.\n", "a.example.\nb.example.net.\n"):
             with self.subTest(out=out):
                 fields = self.fields(self.status(dig_out=out, dig_rc=0))
-                self.assertEqual(fields["gateway_dns"], "dead")
+                self.assertEqual(fields["dns"], "dead")
 
     def test_a_dig_answer_with_no_name_is_unknown_with_digs_words(self):
         for out, rc, said in (
@@ -883,7 +898,7 @@ class TestStatusBlock(GuestScript):
             with self.subTest(out=out):
                 fields = self.fields(self.status(dig_out=out, dig_rc=rc))
                 self.assertEqual(
-                    fields["gateway_dns"], "unknown: dig exited %d: %s" % (rc, said)
+                    fields["dns"], "unknown: dig exited %d: %s" % (rc, said)
                 )
 
     def test_the_tools_whose_words_it_reads_run_in_the_c_locale(self):
@@ -895,10 +910,10 @@ class TestStatusBlock(GuestScript):
             % shlex.quote(str(seen)),
         )
         self.env.update(LC_ALL="fr_FR.UTF-8", LANG="fr_FR.UTF-8")
-        self.assertEqual(self.fields(self.status())["gateway_dns"], "ok")
+        self.assertEqual(self.fields(self.status())["dns"], "ok")
         self.assertEqual(seen.read_text(), "C")
 
-    def test_a_gateway_that_sends_no_reply_is_dead_whatever_dig_exits(self):
+    def test_a_resolver_that_sends_no_reply_is_dead_whatever_dig_exits(self):
         # bind9 #3235 and #3615: exit 0 on an ICMP unreachable.
         for out, rc in (
             (";; no servers could be reached\n", 9),
@@ -911,7 +926,7 @@ class TestStatusBlock(GuestScript):
         ):
             with self.subTest(out=out, rc=rc):
                 fields = self.fields(self.status(dig_out=out, dig_rc=rc))
-                self.assertEqual(fields["gateway_dns"], "dead")
+                self.assertEqual(fields["dns"], "dead")
 
     def test_egress_that_cannot_connect_or_times_out_is_dead(self):
         for rc, err in (
@@ -922,9 +937,7 @@ class TestStatusBlock(GuestScript):
                 fields = self.fields(
                     self.status(curl_rc=rc, curl_out="000", curl_err=err)
                 )
-                self.assertEqual(
-                    (fields["internet"], fields["gateway_dns"]), ("dead", "ok")
-                )
+                self.assertEqual((fields["internet"], fields["dns"]), ("dead", "ok"))
 
     def test_any_other_curl_answer_is_unknown_with_curls_words(self):
         for rc, out, err, said in (

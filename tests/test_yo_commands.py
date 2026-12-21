@@ -2878,7 +2878,7 @@ HEALTHY_GUEST = {
     "rootfs_full": "no",
     "rootdisk": "ok",
     "internet": "ok",
-    "gateway_dns": "ok",
+    "dns": "ok",
 }
 
 
@@ -3530,7 +3530,7 @@ class TestCmdStatusReadsTheGuestBlock(StatusRunner, unittest.TestCase):
     def test_a_word_key_that_answers_another_word_is_named_in_the_warning(self):
         for key, words in (
             ("internet", "ok or dead"),
-            ("gateway_dns", "ok or dead"),
+            ("dns", "ok or dead"),
             ("rootdisk", "ok or full"),
             ("rootfs_full", "yes or no"),
         ):
@@ -3542,7 +3542,7 @@ class TestCmdStatusReadsTheGuestBlock(StatusRunner, unittest.TestCase):
                 self.assertEqual(self.raised.code, 1)
 
     def test_no_network_line_is_guessed_from_a_word_the_guest_never_prints(self):
-        for key in ("internet", "gateway_dns", "rootdisk"):
+        for key in ("internet", "dns", "rootdisk"):
             with self.subTest(key=key):
                 self.assertEqual(
                     self.lines("network:", guest=guest_block(**{key: "lizard"})), []
@@ -3692,7 +3692,7 @@ class TestCmdStatusExitCode(StatusRunner, unittest.TestCase):
             "root disk out of reserve": dict(guest=guest_block(rootdisk="full")),
             "egress unit failed": dict(guest=guest_block(egress="failed")),
             "internet dead": dict(guest=guest_block(internet="dead")),
-            "gateway dns dead": dict(guest=guest_block(gateway_dns="dead")),
+            "dns dead": dict(guest=guest_block(dns="dead")),
             "a key not reported": dict(guest=guest_block(version=None)),
             "helper failed": dict(
                 guest=mock.Mock(returncode=127, stdout="", stderr="")
@@ -3763,30 +3763,30 @@ class TestCmdStatusExitCode(StatusRunner, unittest.TestCase):
 
 
 class TestNetworkLine(unittest.TestCase):
-    def line(self, internet_ok, gateway_ok, rootdisk_full=False):
-        return yo.status.network_line(internet_ok, gateway_ok, rootdisk_full)
+    def line(self, internet_ok, dns_ok, rootdisk_full=False):
+        return yo.status.network_line(internet_ok, dns_ok, rootdisk_full)
 
     def test_both_ok(self):
         self.assertEqual(self.line(True, True), yo.StatusLine("network: ok"))
 
-    def test_dead_egress_with_answering_gateway_blames_a_default_route_vpn(self):
+    def test_dead_egress_with_resolving_box_blames_a_default_route_vpn(self):
         self.assertEqual(
             self.line(False, True),
             yo.StatusLine(
-                "network: WARNING guest egress is dead while the gateway resolves "
-                "names — a VPN on the host likely owns its default route",
+                "network: WARNING guest egress is dead while the box resolves names — "
+                "a VPN on the host likely owns its default route",
                 True,
             ),
         )
 
-    def test_a_silent_gateway_with_working_egress_blames_the_hosts_vpn_or_dns_filter(
+    def test_a_box_that_resolves_no_name_with_working_egress_blames_the_hosts_vpn_or_dns_filter(
         self,
     ):
         self.assertEqual(
             self.line(True, False),
             yo.StatusLine(
-                "network: WARNING the gateway resolves no name while egress works — "
-                "DNS through the gateway will fail; check the host's VPN or DNS filter",
+                "network: WARNING the box resolves no name while egress works — "
+                "check the host's VPN or DNS filter",
                 True,
             ),
         )
@@ -3795,7 +3795,7 @@ class TestNetworkLine(unittest.TestCase):
         self.assertEqual(
             self.line(False, False),
             yo.StatusLine(
-                "network: WARNING the guest reaches neither the internet nor the gateway's DNS — "
+                "network: WARNING the guest reaches neither the internet nor name resolution — "
                 "check yo status's lima line and the host's VPN",
                 True,
             ),
@@ -3803,9 +3803,9 @@ class TestNetworkLine(unittest.TestCase):
 
     def test_a_full_root_disk_is_named_whatever_the_probes_blame(self):
         for internet_ok in (True, False):
-            for gateway_ok in (True, False):
-                with self.subTest(internet_ok=internet_ok, gateway_ok=gateway_ok):
-                    line = self.line(internet_ok, gateway_ok, rootdisk_full=True)
+            for dns_ok in (True, False):
+                with self.subTest(internet_ok=internet_ok, dns_ok=dns_ok):
+                    line = self.line(internet_ok, dns_ok, rootdisk_full=True)
                     self.assertTrue(line.warning)
                     self.assertIn("root disk is full", line.text)
                     self.assertIn("`yo gc --yes`", line.text)
@@ -3813,9 +3813,7 @@ class TestNetworkLine(unittest.TestCase):
                     self.assertIn(
                         "egress %s" % ("ok" if internet_ok else "dead"), line.text
                     )
-                    self.assertIn(
-                        "gateway %s" % ("ok" if gateway_ok else "dead"), line.text
-                    )
+                    self.assertIn("DNS %s" % ("ok" if dns_ok else "dead"), line.text)
 
 
 class FakeStarter:

@@ -772,8 +772,8 @@ cmd_aws_check() {
 # curl says it could not connect (exit 7) or timed out (exit 28), and any other
 # answer as `unknown:` with curl's own words, so a missing curl, a TLS failure
 # or a code it never prints is shown, never read as either. An address, not a
-# name: the box resolves through the gateway, so a probe by name dies with the
-# gateway's DNS and egress could never be told apart from it.
+# name: the box resolves through its own resolver, so a probe by name dies with
+# that resolver's DNS and egress could never be told apart from it.
 EGRESS_PROBE_URL=https://1.1.1.1
 EGRESS_PROBE_SECONDS=5
 
@@ -789,16 +789,18 @@ probe_egress() {
     fi
 }
 
-# The gateway's DNS probe, printing the word status reports. ok when the
-# gateway resolved a real name to an address. Lima's gateway answers some
-# questions itself while a name it must ask the host for can time out, so only
-# a resolved address proves lookups work. dead when the gateway answered with
-# no address (nothing, or a CNAME chain alone) or dig says no reply came; any
-# other answer is `unknown:` with dig's words. dig's exit code says nothing:
-# bind9 reports 0 on an ICMP unreachable or a reset connection
-# (isc-projects/bind9 #3235, #3615), and +short prints its errors as ;; lines
-# on stdout.
-GATEWAY_DNS_PROBE_NAME=github.com
+# The DNS probe, printing the word status reports. It asks the box's own
+# resolver, whatever resolv.conf names (the gateway on a public box, another
+# resolver where a private module points the box), so it measures the lookups
+# the box makes. ok when that resolver resolved a real name to an address.
+# Lima's gateway answers some questions itself while a name it must ask the
+# host for can time out, so only a resolved address proves lookups work. dead
+# when the resolver answered with no address (nothing, or a CNAME chain alone)
+# or dig says no reply came; any other answer is `unknown:` with dig's words.
+# dig's exit code says nothing: bind9 reports 0 on an ICMP unreachable or a
+# reset connection (isc-projects/bind9 #3235, #3615), and +short prints its
+# errors as ;; lines on stdout.
+DNS_PROBE_NAME=github.com
 
 # Whether a line of dig's is its word for a question no server answered: `;;
 # no servers could be reached`, or bind 9.18's `;; communications error to
@@ -817,9 +819,9 @@ dig_no_reply() {
     return "${found}"
 }
 
-probe_gateway_dns() {
+probe_dns() {
     local reply line rc=0 address=0 unnamed=0
-    reply=$(dig +short +time=2 +tries=1 "@${YOLOBOX_GATEWAY}" "${GATEWAY_DNS_PROBE_NAME}" A 2>&1) || rc=$?
+    reply=$(dig +short +time=2 +tries=1 "${DNS_PROBE_NAME}" A 2>&1) || rc=$?
     while IFS= read -r line; do
         if [[ ${line} =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]]; then
             address=1
@@ -906,11 +908,11 @@ rootfs_full() {
 # Everything `yo status` asks the box, as KEY=value lines in one round trip;
 # yo prints a line per key and warns about a key that is missing, so a probe
 # that fails leaves its value empty and never fails the block. internet= and
-# gateway_dns= tell apart the two host-VPN shapes: a VPN that owns the host's
-# default route kills egress while the gateway still answers DNS; one that
-# blackholes lima's gateway leaves egress working while the gateway's DNS goes
-# silent. rootdisk=full names a root disk too full for dhcpcd to write
-# resolv.conf, which would otherwise be blamed on the network.
+# dns= tell apart the two host-VPN shapes: a VPN that owns the host's default
+# route kills egress while the box's DNS still resolves; one that blackholes
+# lima's gateway leaves egress working while a box resolving through the
+# gateway gets no answer. rootdisk=full names a root disk too full for dhcpcd
+# to write resolv.conf, which would otherwise be blamed on the network.
 cmd_status() {
     want_args status 'status (takes no arguments)' 0 "$@"
     local unit free_mib rootdisk=''
@@ -932,7 +934,7 @@ cmd_status() {
     fi
     field rootdisk "${rootdisk}"
     field internet "$(probe_egress)"
-    field gateway_dns "$(probe_gateway_dns)"
+    field dns "$(probe_dns)"
 }
 
 # Prints the one line of the flake-ref stamp. Fails, naming the file, when it
