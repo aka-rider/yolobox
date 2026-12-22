@@ -335,7 +335,6 @@ class HelpHostAndSession(YoCase):
             for name in ("proj", "two\nlines"):
                 os.makedirs(os.path.join(home, name))
             os.makedirs(os.path.join(world.state["guest_home"], "proj", ".git"))
-            self.addCleanup(os.chdir, os.getcwd())
             world.fail("ssh", "landing-dir", 0, "", out="/etc\n")
             os.chdir(os.path.join(home, "proj"))
             result = world.run("enter", tty=True)

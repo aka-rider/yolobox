@@ -445,6 +445,7 @@ class World:
         # The home is the scratch root itself, and the root is named w<N>, which
         # keeps HOME short enough for the unix socket paths yo and its 1Password
         # agent bind under it.
+        self.start_dir = os.getcwd()
         self.root = claim_root()
         self.home = self.root
         self.bin = os.path.join(self.root, "b")
@@ -505,8 +506,10 @@ class World:
             del sys.modules[name]
         sys.modules.update(self._saved_modules)
         if self.saved is not None:
-            shutil.rmtree(os.path.dirname(self.saved), ignore_errors=True)
-        shutil.rmtree(self.root, ignore_errors=True)
+            shutil.rmtree(os.path.dirname(self.saved))
+        # A test may have moved into the scratch dir, which then cannot be removed whole.
+        os.chdir(self.start_dir)
+        shutil.rmtree(self.root)
         return False
 
     @staticmethod

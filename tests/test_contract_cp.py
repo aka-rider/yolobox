@@ -67,7 +67,6 @@ class CpCase(unittest.TestCase):
     def setUp(self):
         self.world = World("darwin").__enter__()
         self.addCleanup(self.world.__exit__, None, None, None)
-        self.addCleanup(os.chdir, os.getcwd())
         up_box(self.world)
         self.home = os.path.realpath(self.world.home)
         self.guest = self.world.state["guest_home"]
