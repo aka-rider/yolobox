@@ -152,6 +152,8 @@ Commands:
 ## Facts the code does not tell you
 
 - Lima 2 logs `host key mismatch` while the initrd answers, because its pin is stage 2's and the initrd's key is new on every boot. The warning is Lima's and cannot be avoided.
+- Lima's gateway (gvisor-tap-vsock, in the hostagent) lets a guest have 128 unfinished outbound TCP connections. An unanswered one holds its slot until the host's dial times out after 30 s, and above the limit the gateway drops a new SYN without a word. So about 4.3 unanswered attempts per second, a port scan for example, keep the table full, and every other new TCP connection of the box then hangs. Lima has no setting for either number.
+- For each guest `ping`, Lima's gateway reads one ICMP message from the host and gives up when it is not that ping's reply. An ICMP error that another flow caused can take its place. So a `ping` that fails in a box while a scan runs does not prove that the box is offline. Probe with TCP to an address.
 - herdr gives panes `SSH_AUTH_SOCK=<its API socket>.agent`, a symlink that follows an agent registered over the API only while that connection lives. That is why the box runs `herdr-agent-lease`.
 - passt keeps the guest's UDP source port on the host, so a box's tailscale module sets `port = 0`, and a box's fixed UDP ports must stay clear of the host's programs.
 - Never relabel the libvirt hook to get around an SELinux denial. Nothing removes the policy module but `semodule -r yolobox-virt-hook`.
