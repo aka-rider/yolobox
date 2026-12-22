@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
+"""Serve the guest short-lived AWS credentials of the allowed profiles on a unix socket."""
+
 import argparse
-import contextlib
-import enum
+import fcntl
 import http.server
 import io
 import json
 import os
 import re
+import select
 import signal
 import socket
 import socketserver
@@ -18,81 +20,83 @@ import time
 import traceback
 from datetime import datetime, timezone
 from http import HTTPStatus
-from typing import NamedTuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from yolobox_cli.common import (  # noqa: E402
     PROFILE_NAME_PATTERN,
     PROFILE_NAME_RE,
-    held_flock,
-    pid_exit_watch,
     sanitize,
 )
 
-EXIT_OK = 0
-# Without a working watch nothing would ever end this broker, so it ends itself
-# and says so in its exit status.
-EXIT_WATCH_FAILED = 1
-# `aws configure export-credentials` gets this long before it is killed: an SSO
-# login prompt or a hung credential_process must not park the broker.
+# A hung `aws` (an SSO login prompt, a credential_process) is killed after this long.
 MINT_TIMEOUT_SECONDS = 30
-# Each socket serves one connection at a time and the rest wait in the listen
-# backlog, so a connection is bounded in time: its request line and headers
-# must have arrived this long after the accept, whatever the pace of the
-# client's bytes, ...
+# One client is served at a time, so each is bounded in time and size: its request line
+# and headers are complete this long after the accept, whatever the pace of its bytes,
 REQUEST_HEAD_SECONDS = 10
-# ... and in size: a real request is a couple of hundred bytes, the stdlib
-# would allow 6.4 MB.
+# no longer than this (a real one is a couple of hundred bytes),
 MAX_REQUEST_HEAD_BYTES = 8192
-# ... and the reply, a kilobyte at most, is written within this long.
+# and the reply is written within this long.
 SEND_TIMEOUT_SECONDS = 10
-# Cached credentials with less than this left are minted again: a guest that
-# gets them has time to use them before they lapse.
+# Cached credentials with less than this left are minted again, so the guest has time
+# to use what it gets.
 REMINT_WINDOW_SECONDS = 600
-# A failing mint (an expired SSO login) is retried at most this often, not on
-# every request.
+# A failing mint (an expired SSO login) is not retried on every request.
 MIN_REMINT_INTERVAL_SECONDS = 5.0
-# A live broker answers a connect at once; a probe that hangs is not one.
-SOCKET_PROBE_TIMEOUT_SECONDS = 1.0
-# The "Version" field of botocore's credential_process JSON.
-CREDENTIAL_PROCESS_VERSION = 1
-# The one Expiration shape served: with a zone, because botocore rejects
-# a timestamp without one.
-EXPIRATION_SERVED_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
-# The listen backlog, which bounds the connections waiting for the one handler.
-REQUEST_QUEUE_SIZE = 64
 # A guest-chosen request path is cut to this many characters in broker.log.
 LOGGED_PATH_MAX = 256
-# The guest chooses how often the broker writes a line, so broker.log rolls
-# over to broker.log.1 at this size and the two never hold more than twice it.
+# The guest chooses how often a line is written, so broker.log rolls over to
+# broker.log.1 at this size and the two never hold more than twice it.
 LOG_MAX_BYTES = 1 << 20
-# Every broker.log line starts with its UTC time in this format.
-LOG_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
+# The guest gets one body per kind of failure; anything with detail stays in the log.
+SSO_BODY = (
+    "the host's SSO session expired: run `aws sso login --profile {profile}` "
+    "on the host\n"
+)
+DENIED_BODY = (
+    "AWS denied profile {profile}'s role to your SSO user; the host's `aws` "
+    "fails the same way. Ask your AWS admin for access, or use another profile\n"
+)
+OTHER_BODY = "mint failed; the detail is in broker.log on the host\n"
+REQUEST_FAILED_BODY = "request failed; the detail is in broker.log\n"
+# The CLI's stderr wording, checked in this order; none of it means OTHER_BODY.
+STDERR_BODIES = (
+    ("Token has expired", SSO_BODY),
+    ("refresh failed", SSO_BODY),
+    ("Error loading SSO Token", SSO_BODY),
+    ("SSO session associated with this profile has expired", SSO_BODY),
+    ("ForbiddenException", DENIED_BODY),
+    ("AccessDenied", DENIED_BODY),
+    ("UnauthorizedException", DENIED_BODY),
+)
+# botocore's versions print "Z", "+00:00", "+0000" or no zone (UTC), with a fraction of
+# any width or none; fromisoformat on 3.9 reads only a colon offset.
+EXPIRATION_RE = re.compile(
+    r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?"
+)
 
-def clip(text, limit=LOGGED_PATH_MAX):
-    if len(text) <= limit:
-        return text
-    return f"{text[:limit]}...({len(text) - limit} more)"
+# The `aws` being waited on, for a broker that ends to kill with all it spawned.
+mint_in_flight = None
 
 
 def log(msg):
-    stamp = datetime.now(timezone.utc).strftime(LOG_TIME_FORMAT)
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     sys.stderr.write(f"{stamp} {sanitize(msg)}\n")
-    sys.stderr.flush()
+
+
+def clip(text):
+    if len(text) <= LOGGED_PATH_MAX:
+        return text
+    return f"{text[:LOGGED_PATH_MAX]}...({len(text) - LOGGED_PATH_MAX} more)"
 
 
 class CappedLog(io.TextIOBase):
-    """broker.log as sys.stderr, rolled over to broker.log.1 before a write
-    would take it past LOG_MAX_BYTES. fd 2 follows the live file, so what
-    Python itself writes there (a fatal error) lands beside the lines."""
+    """broker.log as sys.stderr and fd 2, rolled over before it passes LOG_MAX_BYTES."""
 
     def __init__(self, path):
         self.path = path
-        # Taken by whichever thread logs, never by a signal handler: a handler
-        # that logged while the thread it interrupted held this would wait
-        # for itself.
+        # A signal handler must never log: it could wait for its own thread's lock.
         self.lock = threading.Lock()
         self.reopen()
 
@@ -111,693 +115,394 @@ class CappedLog(io.TextIOBase):
         return len(text)
 
 
-def fail(msg):
-    print(f"ERROR={msg}")
-    sys.stdout.flush()
-    sys.exit(1)
-
-
-def parse_args():
-    p = argparse.ArgumentParser(allow_abbrev=False)
-    p.add_argument("--socket", required=True, metavar="PATH")
-    p.add_argument("--control-socket", required=True, metavar="PATH")
-    p.add_argument("--watch-pid", type=int, required=True)
-    p.add_argument("--allow", nargs="+", required=True, metavar="PROFILE")
-    p.add_argument("--log", required=True, metavar="PATH")
-    args = p.parse_args()
-    for name in args.allow:
-        if not PROFILE_NAME_RE.fullmatch(name):
-            fail(f"invalid profile name {name!r}: must match {PROFILE_NAME_PATTERN}")
-    return args
-
-
-def reclaim_socket_path(path):
-    try:
-        mode = os.lstat(path).st_mode
-    except FileNotFoundError:
-        return
-    except OSError as e:
-        fail(f"cannot stat existing path {path}: {e}")
-    if not stat.S_ISSOCK(mode):
-        fail(f"{path} exists and is not a socket; refusing to remove it")
-
-    probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    probe.settimeout(SOCKET_PROBE_TIMEOUT_SECONDS)
-    try:
-        probe.connect(path)
-    except ConnectionRefusedError:
-        pass
-    except FileNotFoundError:
-        return
-    except OSError as e:
-        fail(f"cannot probe existing socket {path}: {e}")
-    else:
-        fail(f"another aws-broker is already serving {path}")
-    finally:
-        probe.close()
-
-    try:
-        os.unlink(path)
-    except FileNotFoundError:
-        pass
-    except OSError as e:
-        fail(f"cannot remove stale socket {path}: {e}")
-
-
-class BoundSocket(NamedTuple):
-    path: str
-    identity: tuple  # (st_dev, st_ino) of the socket file at bind
-
-
-def unlink_if_same_identity(path, identity):
-    try:
-        st = os.lstat(path)
-    except OSError as e:
-        log(f"cannot stat {path} at shutdown, leaving it: {e}")
-        return
-    if (st.st_dev, st.st_ino) != identity:
-        log(f"{path} is not the socket this broker bound; leaving it")
-        return
-    try:
-        os.unlink(path)
-    except OSError as e:
-        log(f"cannot remove {path} at shutdown: {e}")
-
-
-def register_pid_watch_event(pid):
-    """Watch a pid for exit, without waiting for it yet.
-
-    Returns a function that blocks until the process has exited.
-    """
-    try:
-        return pid_exit_watch(pid).wait
-    except ProcessLookupError:
-        fail(f"watched pid {pid} is not running")
-    except OSError as e:
-        fail(f"registration of a watch on pid {pid} failed: {e}")
-
-
-def unlink_bound(sockets):
-    for bound in sockets:
-        unlink_if_same_identity(bound.path, bound.identity)
-
-
-def exit_cleanly(why, sockets, status):
-    log(f"{why}; shutting down")
-    if mint_in_flight is not None:
-        kill_process_group(mint_in_flight)
-    unlink_bound(sockets)
-    os._exit(status)
-
-
-def exit_on_sigterm(stopped, sockets):
-    stopped.wait()
-    exit_cleanly("SIGTERM", sockets, EXIT_OK)
-
-
-def wait_for_pid_exit(pid, sockets, wait_for_exit):
-    try:
-        wait_for_exit()
-    except OSError as failure:
-        exit_cleanly(
-            f"waiting for pid {pid} failed: {failure}", sockets, EXIT_WATCH_FAILED
-        )
-    exit_cleanly(f"watched pid {pid} exited", sockets, EXIT_OK)
-
-
-EXPIRATION_RE = re.compile(
-    r"(\d{4}-\d{2}-\d{2})[T ](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?"
-)
-
-
-# Different botocore versions of `export-credentials --format process` return
-# "2024-01-01T00:00:00Z", "...+00:00", with or without fractional seconds of
-# any width, or no zone at all. fromisoformat (3.9) accepts only a colon
-# offset and a 3 or 6 digit fraction, so the string is rebuilt in that shape;
-# a zone-less timestamp is UTC. Raises ValueError on anything else.
-def parse_expiration(expiration):
-    m = EXPIRATION_RE.fullmatch(expiration)
-    if m is None:
-        raise ValueError(f"unrecognised expiration timestamp {expiration!r}")
-    day, clock, fraction, zone = m.groups()
-    fraction = (fraction or "")[:6].ljust(6, "0")
-    if zone is None or zone == "Z":
-        zone = "+00:00"
-    elif ":" not in zone:
-        zone = zone[:3] + ":" + zone[3:]
-    return datetime.fromisoformat(f"{day}T{clock}.{fraction}{zone}")
-
-
-def seconds_to_expiry(expiration):
-    return (parse_expiration(expiration) - datetime.now(timezone.utc)).total_seconds()
-
-
-# The `aws` a request is waiting on, so that a stopped broker can end it: a
-# replaced broker os._exits, and the `aws` it left running, with whatever that
-# spawned (a credential_process, an SSO browser helper), would run on.
-mint_in_flight = None
-
-
 def kill_process_group(proc):
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
-        pass
+        pass  # the whole group has exited, which is what the kill is for
 
 
-# `aws` in its own session, so that a timeout ends its whole process group:
-# killing `aws` alone, as subprocess.run's timeout does, leaves a
-# credential_process it spawned running, with the pipes it inherited open.
-# Raises TimeoutExpired after MINT_TIMEOUT_SECONDS, like run().
 def run_aws(argv):
+    """(exit code, stdout, stderr) of `argv`."""
     global mint_in_flight
-    proc = subprocess.Popen(
+    with subprocess.Popen(
         argv,
-        # Bytes, decoded by the caller: text=True would raise on a byte that is
-        # not UTF-8.
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        # The CLI may prompt (an SSO login, a device code). Stdin is
-        # the launcher's, so it must never be read.
+        # The CLI may prompt (an SSO login, a device code).
         stdin=subprocess.DEVNULL,
+        # So that a timeout or the broker's end kills what it spawned too.
         start_new_session=True,
-    )
-    mint_in_flight = proc
-    try:
+    ) as proc:
+        mint_in_flight = proc
         try:
             stdout, stderr = proc.communicate(timeout=MINT_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
+            # Leaving the block drops the pipes undrained: a grandchild that escaped
+            # the group could hold them open for ever.
             kill_process_group(proc)
-            # Reap `aws` and drop the pipes without draining them: a grandchild
-            # that escaped the group could hold them open for ever.
-            proc.wait()
-            proc.stdout.close()
-            proc.stderr.close()
             raise
-    finally:
-        mint_in_flight = None
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        finally:
+            mint_in_flight = None
+    return proc.returncode, stdout, stderr
 
 
-class MintFailure(enum.Enum):
-    """Why a mint failed, as far as the guest is told."""
+class MintError(Exception):
+    """A failed mint: the line for broker.log, and the body the guest gets instead."""
 
-    SSO_LOGIN = "sso_login"
-    DENIED = "denied"
-    OTHER = "other"
-
-
-class MintError(NamedTuple):
-    kind: MintFailure
-    text: str  # one line for broker.log; never shown to the guest
+    def __init__(self, text, body=OTHER_BODY):
+        super().__init__(text)
+        self.body = body
 
 
-# The CLI's stderr wording, checked in this order; a failure matching none is OTHER.
-STDERR_MARKERS = (
-    (
-        MintFailure.SSO_LOGIN,
-        (
-            "Token has expired",
-            "refresh failed",
-            "Error loading SSO Token",
-            "SSO session associated with this profile has expired",
-        ),
-    ),
-    (
-        MintFailure.DENIED,
-        ("ForbiddenException", "AccessDenied", "UnauthorizedException"),
-    ),
-)
+def parse_expiration(text):
+    """The aware UTC time `text` names; ValueError when it is no timestamp."""
+    match = EXPIRATION_RE.fullmatch(text)
+    if match is None:
+        raise ValueError(f"unrecognised expiration timestamp {text!r}")
+    day, clock, zone = match.groups()
+    zone = "+00:00" if zone in (None, "Z") else f"{zone[:3]}:{zone[-2:]}"
+    return datetime.fromisoformat(f"{day}T{clock}{zone}").astimezone(timezone.utc)
 
 
-def classify_stderr(stderr):
-    for kind, markers in STDERR_MARKERS:
-        if any(marker in stderr for marker in markers):
-            return kind
-    return MintFailure.OTHER
-
-
-def other_failure(text):
-    return None, MintError(MintFailure.OTHER, text)
-
-
-# Runs the host's full credential resolution for the profile (including any
-# credential_process) and returns (the process-format JSON, None), or
-# (None, MintError) on any failure. Never raises: every caller turns a
-# failure into ERROR=/500 output instead.
 def export_credentials(profile):
+    """(the four fields to serve, their expiry) from the host's `aws`, or MintError."""
+    command = f"aws configure export-credentials --profile {profile}"
     try:
-        proc = run_aws(
-            [
-                "aws",
-                "configure",
-                "export-credentials",
-                "--profile",
-                profile,
-                "--format",
-                "process",
-            ]
-        )
+        code, stdout, stderr = run_aws([*command.split(), "--format", "process"])
     except subprocess.TimeoutExpired:
-        return other_failure(
-            f"'aws configure export-credentials' timed out after {MINT_TIMEOUT_SECONDS}s"
-        )
+        raise MintError(f"'{command}' timed out after {MINT_TIMEOUT_SECONDS}s")
     except FileNotFoundError:
-        return other_failure("'aws' is not on PATH")
-
-    stdout = proc.stdout.decode("utf-8", "replace")
-    stderr = proc.stderr.decode("utf-8", "replace")
-    if proc.returncode != 0:
-        # Never stdout: a CLI that fails after printing the credentials would
-        # put them in broker.log. Its size says whether it printed at all.
-        detail = stderr.strip() or f"no stderr, {len(proc.stdout)} bytes of stdout"
-        return None, MintError(
-            classify_stderr(stderr),
-            f"'aws configure export-credentials --profile {profile}' failed "
-            f"(exit {proc.returncode}): {detail}",
+        raise MintError("'aws' is not on PATH")
+    if code != 0:
+        said = stderr.decode("utf-8", "replace")
+        # Never stdout: a CLI that fails after printing the credentials would put them
+        # in broker.log. Its size says whether it printed at all.
+        detail = said.strip() or f"no stderr, {len(stdout)} bytes of stdout"
+        raise MintError(
+            f"'{command}' failed (exit {code}): {detail}",
+            next((body for mark, body in STDERR_BODIES if mark in said), OTHER_BODY),
         )
-
     try:
-        data = json.loads(stdout)
+        data = json.loads(stdout.decode("utf-8", "replace"))
     except json.JSONDecodeError as e:
-        return other_failure(f"unparseable export-credentials output: {e}")
-
+        raise MintError(f"unparseable export-credentials output: {e}")
     if not isinstance(data, dict):
-        return other_failure(
-            f"export-credentials output is a {type(data).__name__}, not an object"
-        )
-
+        kind = type(data).__name__
+        raise MintError(f"export-credentials output is a {kind}, not an object")
     if not data.get("SessionToken"):
-        return other_failure(
-            f"profile '{profile}' returned no SessionToken — these are long-lived keys and "
-            "must never be served to the guest. Remove it from the broker's --allow list, or "
-            "point its aws config at a role_arn/credential_process instead of a static IAM user."
+        raise MintError(
+            f"profile '{profile}' returned no SessionToken — these are long-lived keys "
+            "and must never be served to the guest. Remove it from the broker's "
+            "--allow list, or point its aws config at a role_arn/credential_process "
+            "instead of a static IAM user."
         )
-
-    # Names only, never values: this message reaches broker.log.
-    for field in ("AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration"):
-        value = data.get(field)
-        if not isinstance(value, str) or not value:
-            return other_failure(
+    fields = ("AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration")
+    for field in fields:
+        # Names only, never values: this message reaches broker.log.
+        if not isinstance(data.get(field), str) or not data[field]:
+            raise MintError(
                 f"export-credentials field {field} is missing or not a non-empty string"
             )
     try:
-        expiration = parse_expiration(data["Expiration"])
-    except ValueError as e:
-        return other_failure(f"export-credentials field Expiration is unusable: {e}")
-
-    return {
-        "AccessKeyId": data["AccessKeyId"],
-        "SecretAccessKey": data["SecretAccessKey"],
-        "SessionToken": data["SessionToken"],
-        # Always one shape with a zone: the guest's botocore rejects a
-        # zone-less timestamp, and the parser above accepts those.
-        "Expiration": expiration.astimezone(timezone.utc).strftime(
-            EXPIRATION_SERVED_FORMAT
-        ),
-    }, None
+        expires = parse_expiration(data["Expiration"])
+    except (ValueError, OverflowError) as e:
+        raise MintError(f"export-credentials field Expiration is unusable: {e}")
+    served = {field: data[field] for field in fields}
+    # One shape with a zone: the guest's botocore rejects a timestamp without one.
+    served["Expiration"] = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return served, expires.timestamp()
 
 
 class ProfileCache:
-    """One profile's cached credentials, minted by the request that needs them."""
+    """One profile's credentials, minted by the request that needs them."""
 
     def __init__(self, profile):
         self.profile = profile
         self.creds = None
-        self.last_mint_attempt = None
-        # What a 500 says while no mint has failed yet (a request inside the
-        # throttle of a mint that succeeded, after its credentials expired).
-        self.last_failure = MintFailure.OTHER
-
-    def usable(self):
-        """The cached credentials while they have not expired, else None."""
-        creds = self.creds
-        if creds is None or seconds_to_expiry(creds["Expiration"]) <= 0:
-            return None
-        return creds
+        self.expires = 0.0
+        self.last_attempt = float("-inf")
+        # The body of a 500: the last mint's, or OTHER_BODY when that one succeeded.
+        self.failure = OTHER_BODY
 
     def get(self):
-        """Usable credentials, or None when nothing usable is left. A cache within
-        REMINT_WINDOW_SECONDS of expiry is minted again first; a failed mint keeps
-        serving the cache until it expires."""
-        creds = self.usable()
-        refresh_due = (
-            creds is None
-            or seconds_to_expiry(creds["Expiration"]) < REMINT_WINDOW_SECONDS
-        )
-        if refresh_due:
-            self.mint_unless_throttled()
-        return self.usable()
-
-    def mint_unless_throttled(self):
-        now = time.monotonic()
+        """Unexpired credentials, or None, after minting when the cache is near."""
         if (
-            self.last_mint_attempt is not None
-            and now - self.last_mint_attempt < MIN_REMINT_INTERVAL_SECONDS
+            self.expires - time.time() < REMINT_WINDOW_SECONDS
+            and time.monotonic() - self.last_attempt >= MIN_REMINT_INTERVAL_SECONDS
         ):
-            return
-        self.last_mint_attempt = now
+            self.mint()
+        return self.creds if self.expires > time.time() else None
+
+    def mint(self):
+        self.last_attempt = time.monotonic()
         log(f"{self.profile}: minting credentials")
-        creds, err = export_credentials(self.profile)
-        if err:
-            log(f"{self.profile}: mint failed: {err.text}")
-            self.last_failure = err.kind
-            return
-        self.last_failure = MintFailure.OTHER
-        self.creds = creds
-        log(f"{self.profile}: minted, expires {creds['Expiration']}")
-
-
-class UnixHTTPServer(socketserver.UnixStreamServer):
-    request_queue_size = REQUEST_QUEUE_SIZE
-
-    # The base class prints the traceback to stderr as it is, past sanitize().
-    def handle_error(self, request, client_address):
-        log(f"request handler crashed: {traceback.format_exc()}")
-
-
-# The 500 body the guest sees, one per kind of failure. Everything that could
-# carry detail (aws stderr, host paths, account ids) stays in broker.log.
-MINT_FAILED_BODIES = {
-    MintFailure.SSO_LOGIN: (
-        "the host's SSO session expired: run `aws sso login --profile {profile}` "
-        "on the host\n"
-    ),
-    MintFailure.DENIED: (
-        "AWS denied profile {profile}'s role to your SSO user; the host's `aws` "
-        "fails the same way. Ask your AWS admin for access, or use another profile\n"
-    ),
-    MintFailure.OTHER: "mint failed; the detail is in broker.log on the host\n",
-}
-assert set(MINT_FAILED_BODIES) == set(MintFailure)
-
-
-def mint_failed_body(profile, kind):
-    return MINT_FAILED_BODIES[kind].format(profile=profile)
-
-
-REQUEST_FAILED_BODY = "request failed; the detail is in broker.log\n"
-
-CREDS_PATH_PREFIX = "/creds/"
-
-
-def creds_profile(path):
-    """The profile a /creds/<profile> path names; None for any other path."""
-    if not path.startswith(CREDS_PATH_PREFIX):
-        return None
-    return path[len(CREDS_PATH_PREFIX) :]
-
-
-class Reply(NamedTuple):
-    status: HTTPStatus
-    content_type: str
-    body: str
-
-
-def json_reply(status, payload):
-    return Reply(status, "application/json", json.dumps(payload))
-
-
-def text_reply(status, body):
-    return Reply(status, "text/plain", body)
-
-
-class RequestHeadTooLarge(Exception):
-    """The request line and headers ran past MAX_REQUEST_HEAD_BYTES."""
-
-
-class RequestHeadTooSlow(Exception):
-    """The request line and headers were not complete within REQUEST_HEAD_SECONDS."""
-
-
-class RequestHeadReader:
-    """The request's rfile: refuses more than `limit` bytes and more than
-    `seconds` in total. The socket's own timeout restarts at every byte, so a
-    client trickling one byte per timeout would otherwise hold the broker for
-    ever."""
-
-    def __init__(self, sock, limit, seconds):
-        self.sock = sock
-        self.limit = limit
-        self.deadline = time.monotonic() + seconds
-        self.received = 0
-        self.buffer = b""
-
-    def readline(self, size=-1):
-        while b"\n" not in self.buffer and (size < 0 or len(self.buffer) < size):
-            chunk = self.receive()
-            if not chunk:
-                break
-            self.buffer += chunk
-        end = self.buffer.find(b"\n") + 1 or len(self.buffer)
-        if size >= 0:
-            end = min(end, size)
-        line, self.buffer = self.buffer[:end], self.buffer[end:]
-        return line
-
-    def receive(self):
-        left = self.deadline - time.monotonic()
-        if left <= 0:
-            raise RequestHeadTooSlow()
-        self.sock.settimeout(left)
         try:
-            chunk = self.sock.recv(4096)
+            self.creds, self.expires = export_credentials(self.profile)
+        except MintError as failure:
+            log(f"{self.profile}: mint failed: {failure}")
+            self.failure = failure.body
+            return
+        self.failure = OTHER_BODY
+        log(f"{self.profile}: minted, expires {self.creds['Expiration']}")
+
+
+class HeadRefused(OSError):
+    """A request line and headers that are too long or came too slowly."""
+
+
+def read_head(sock):
+    """The request line and headers, bounded in size and in total time."""
+    deadline = time.monotonic() + REQUEST_HEAD_SECONDS
+    late = f"request head not complete after {REQUEST_HEAD_SECONDS}s"
+    head = b""
+    while not (b"\n\r\n" in head or b"\n\n" in head):
+        left = deadline - time.monotonic()
+        if left <= 0:
+            raise HeadRefused(late)
+        sock.settimeout(left)
+        try:
+            chunk = sock.recv(4096)
         except socket.timeout:
-            raise RequestHeadTooSlow() from None
-        self.received += len(chunk)
-        if self.received > self.limit:
-            raise RequestHeadTooLarge()
-        return chunk
+            raise HeadRefused(late) from None
+        if not chunk:
+            break
+        head += chunk
+        if len(head) > MAX_REQUEST_HEAD_BYTES:
+            raise HeadRefused(f"request head over {MAX_REQUEST_HEAD_BYTES} bytes")
+    return head
 
-    def close(self):
-        pass
 
+class Handler(http.server.BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.rfile = io.BytesIO(read_head(self.connection))
 
-class HealthHandler(http.server.BaseHTTPRequestHandler):
-    """yo's /health, and what every connection on either socket goes through.
-
-    The control socket serves this alone; GuestHandler adds /creds/.
-    """
-
-    def __init__(self, caches, watch_pid, *args, **kwargs):
-        self.caches = caches
-        self.watch_pid = watch_pid
-        super().__init__(*args, **kwargs)
-
-    # The Server header: the stdlib's names the Python version too.
+    # The stdlib's Server header names the Python version.
     def version_string(self):
         return "aws-broker"
 
-    def setup(self):
-        super().setup()
-        self.rfile = RequestHeadReader(
-            self.connection, MAX_REQUEST_HEAD_BYTES, REQUEST_HEAD_SECONDS
-        )
-
-    def handle(self):
-        try:
-            super().handle()
-        except RequestHeadTooLarge:
-            log(f"request head over {MAX_REQUEST_HEAD_BYTES} bytes; closed")
-        except RequestHeadTooSlow:
-            log(f"request head not complete after {REQUEST_HEAD_SECONDS}s; closed")
-        except OSError as failure:
-            # The client's doing (it hung up before the answer, say): one line,
-            # never the traceback the base class would print.
-            log(f"client connection failed: {failure}")
-
-    # The base class's access line and error line both go to stderr unsanitized.
+    # The base class writes both of its lines to stderr unsanitized.
     def log_request(self, code="-", size="-"):
         log(f"answered {int(code)}: {clip(self.requestline)}")
 
     def log_error(self, fmt, *args):
         log(fmt % args)
 
-    # The base class answers a bad request line or an unsupported method with
-    # an HTML page that names the Python version; the guest gets the same
-    # generic text as every other failure.
+    # The base class's error page names the Python version.
     def send_error(self, code, message=None, explain=None):
         self.close_connection = True
-        # A request line that did not parse leaves the base class's HTTP/0.9,
-        # under which some Pythons (3.9.6) send neither a status line nor headers.
+        # A request line that did not parse leaves HTTP/0.9, under which some Pythons
+        # (3.9.6) send neither a status line nor headers.
         self.request_version = self.protocol_version
-        self._send(text_reply(HTTPStatus(code), REQUEST_FAILED_BODY))
+        self.reply(code, REQUEST_FAILED_BODY)
 
-    def _send(self, reply):
+    def reply(self, status, body, content_type="text/plain"):
         self.connection.settimeout(SEND_TIMEOUT_SECONDS)
-        body = reply.body.encode()
-        self.send_response(reply.status)
-        self.send_header("Content-Type", reply.content_type)
-        self.send_header("Content-Length", str(len(body)))
+        data = body.encode()
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
-        self.wfile.write(body)
+        self.wfile.write(data)
 
-    def health(self):
-        """What /health answers on this socket: yo's view, for the host only."""
-        return {
-            "pid": os.getpid(),
-            "watch_pid": self.watch_pid,
-            "allow": sorted(self.caches),
-        }
-
-    def route(self):
-        """Return the Reply for GET self.path; may raise."""
+    def answer(self):
+        """(status, body[, content type]) for GET self.path."""
         if self.path == "/health":
-            return json_reply(HTTPStatus.OK, self.health())
-        return text_reply(HTTPStatus.NOT_FOUND, "")
-
-    def do_GET(self):
-        try:
-            reply = self.route()
-        except Exception:
-            # A bug or an unexpected shape must become a clean 500, never a
-            # dropped connection. The traceback carries the exception's own
-            # message, so no code on this path may put a credential in one.
-            log(f"request failed: {clip(self.path)}\n{traceback.format_exc()}")
-            reply = text_reply(HTTPStatus.INTERNAL_SERVER_ERROR, REQUEST_FAILED_BODY)
-        self._send(reply)
-
-
-class GuestHandler(HealthHandler):
-    """The guest's socket: /health, and the credentials under /creds/."""
-
-    # The guest learns that the broker is up and nothing about the host: the
-    # pids are the host's, and the profile list is in its own config already.
-    def health(self):
-        return {"ok": True}
-
-    def route(self):
-        profile = creds_profile(self.path)
-        if profile is None:
-            return super().route()
-        cache = self.caches.get(profile)
+            return HTTPStatus.OK, json.dumps({"ok": True}), "application/json"
+        if not self.path.startswith("/creds/"):
+            return HTTPStatus.NOT_FOUND, ""
+        profile = self.path[len("/creds/") :]
+        cache = self.server.caches.get(profile)
         if cache is None:
-            allowed = ", ".join(sorted(self.caches)) or "(none)"
-            return text_reply(
+            allowed = ", ".join(sorted(self.server.caches))
+            return (
                 HTTPStatus.FORBIDDEN,
                 f"profile '{profile}' is not allowlisted; allowed: {allowed}\n",
             )
         creds = cache.get()
         if creds is None:
-            # The mint's own failure line already says why.
-            return text_reply(
-                HTTPStatus.INTERNAL_SERVER_ERROR,
-                mint_failed_body(profile, cache.last_failure),
-            )
-        return json_reply(
-            HTTPStatus.OK, {"Version": CREDENTIAL_PROCESS_VERSION, **creds}
+            body = cache.failure.format(profile=profile)
+            return HTTPStatus.INTERNAL_SERVER_ERROR, body
+        # Version is that of botocore's credential_process JSON.
+        body = json.dumps({"Version": 1, **creds})
+        return HTTPStatus.OK, body, "application/json"
+
+    def do_GET(self):
+        try:
+            answer = self.answer()
+        except Exception:
+            # A bug must be a clean 500, never a dropped connection. No code on this
+            # path may put a credential into an exception's message.
+            log(f"request failed: {clip(self.path)}\n{traceback.format_exc()}")
+            answer = HTTPStatus.INTERNAL_SERVER_ERROR, REQUEST_FAILED_BODY
+        self.reply(*answer)
+
+
+class Server(socketserver.UnixStreamServer):
+    # The connections waiting for the one handler.
+    request_queue_size = 64
+
+    def __init__(self, path, profiles):
+        self.caches = {profile: ProfileCache(profile) for profile in profiles}
+        # The socket file's mode is all that guards it, and bind creates it with
+        # 0777 & ~umask.
+        old_umask = os.umask(0o177)
+        try:
+            super().__init__(path, Handler)
+        finally:
+            os.umask(old_umask)
+
+    # The base class prints the traceback to stderr as it is, past sanitize().
+    def handle_error(self, request, client_address):
+        if isinstance(sys.exc_info()[1], OSError):
+            log(f"client connection failed: {sys.exc_info()[1]}")
+        else:
+            log(f"request handler crashed: {traceback.format_exc()}")
+
+
+def pid_exit_watch(pid):
+    """Watch `pid` now; the returned function blocks until it has exited."""
+    if hasattr(select, "kqueue"):
+        queue = select.kqueue()
+        event = select.kevent(
+            pid,
+            filter=select.KQ_FILTER_PROC,
+            flags=select.KQ_EV_ADD,
+            fflags=select.KQ_NOTE_EXIT,
         )
+        queue.control([event], 0)
+        return lambda: queue.control(None, 1)
+    if not hasattr(os, "pidfd_open"):
+        raise OSError(
+            f"cannot watch pid {pid}: this Python has neither select.kqueue nor "
+            "os.pidfd_open (macOS, or Linux with a Python that offers pidfd_open)"
+        )
+    pidfd = os.pidfd_open(pid)
+    return lambda: select.select([pidfd], [], [])
 
 
-def bind_server(socket_path, handler_factory):
-    """Bind the 0600 unix socket and return (server, (st_dev, st_ino))."""
-    # Only the socket file's own mode governs who can connect: no bearer
-    # token guards these requests, and this file only ever runs on the host
-    # (a Mac or a Linux PC), as the operator, with no separate agent account
-    # there — 0600 restricts the socket to this user's own processes, with
-    # no window where it is world-connectable. bind() creates the socket file
-    # at mode 0777 & ~umask, so clearing every group/other/execute bit needs
-    # umask 0o177, not the 0o077 that a regular file's 0666 default would
-    # call for.
-    old_umask = os.umask(0o177)
+def end_when_stopped(stopped, endings, sock_path):
+    """The one way a serving broker ends; no ending recorded means SIGTERM."""
+    stopped.wait()
+    why, status = endings[0] if endings else ("SIGTERM", 0)
+    log(f"{why}; shutting down")
+    if mint_in_flight is not None:
+        kill_process_group(mint_in_flight)
     try:
-        server = UnixHTTPServer(socket_path, handler_factory)
+        os.unlink(sock_path)
     except OSError as e:
-        fail(f"cannot bind unix socket {socket_path}: {e}")
-    finally:
-        os.umask(old_umask)
-
-    st = os.lstat(socket_path)
-    return server, (st.st_dev, st.st_ino)
+        log(f"cannot remove {sock_path} at shutdown: {e}")
+    os._exit(status)
 
 
-def bind_guest_server(socket_path, caches, watch_pid):
-    return bind_server(
-        socket_path, lambda *a, **kw: GuestHandler(caches, watch_pid, *a, **kw)
-    )
-
-
-def bind_control_server(socket_path, caches, watch_pid):
-    return bind_server(
-        socket_path, lambda *a, **kw: HealthHandler(caches, watch_pid, *a, **kw)
-    )
-
-
-class Bound(NamedTuple):
-    guest: UnixHTTPServer
-    control: UnixHTTPServer
-    sockets: list  # of BoundSocket
-
-
-def bind_servers(socket_path, control_path, caches, watch_pid):
-    """Bind the guest socket and the host-only control socket, or neither."""
-    guest, guest_identity = bind_guest_server(socket_path, caches, watch_pid)
+def watch(pid, wait_for_exit, stopped, endings):
     try:
-        control, control_identity = bind_control_server(control_path, caches, watch_pid)
-    except SystemExit:
-        # bind_control_server has said why; the guest socket must not outlive it.
-        guest.server_close()
-        unlink_if_same_identity(socket_path, guest_identity)
-        raise
-    return Bound(
-        guest,
-        control,
-        [
-            BoundSocket(socket_path, guest_identity),
-            BoundSocket(control_path, control_identity),
-        ],
-    )
+        wait_for_exit()
+    except OSError as failure:
+        endings.append((f"waiting for pid {pid} failed: {failure}", 1))
+    else:
+        endings.append((f"watched pid {pid} exited", 0))
+    stopped.set()
+
+
+def serve(server, args, stopped, report):
+    """The forked child: detach, say "ok" (or why not) on `report`, then serve."""
+    endings = []
+    try:
+        os.setsid()
+        devnull = os.open(os.devnull, os.O_RDWR)
+        os.dup2(devnull, 0)
+        os.dup2(devnull, 1)
+        os.close(devnull)
+        sys.stderr = CappedLog(os.path.join(args.dir, "broker.log"))
+        wait_for_exit = pid_exit_watch(args.watch_pid)
+    except ProcessLookupError:
+        os.write(report, f"watched pid {args.watch_pid} is not running".encode())
+        os._exit(1)
+    except OSError as e:
+        os.write(report, f"cannot start the broker: {e}".encode())
+        os._exit(1)
+    # Before the threads: one may end the broker, and the start must not read that as
+    # a broker that never served.
+    os.write(report, b"ok")
+    os.close(report)
+    for target, arguments in (
+        (end_when_stopped, (stopped, endings, server.server_address)),
+        (watch, (args.watch_pid, wait_for_exit, stopped, endings)),
+    ):
+        threading.Thread(target=target, args=arguments, daemon=True).start()
+    server.serve_forever()
+
+
+def fail(msg):
+    sys.exit(sanitize(msg))
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--dir", required=True, metavar="DIR")
+    parser.add_argument("--watch-pid", type=int, required=True)
+    parser.add_argument("--allow", nargs="+", required=True, metavar="PROFILE")
+    args = parser.parse_args()
+    for name in args.allow:
+        if not PROFILE_NAME_RE.fullmatch(name):
+            fail(f"invalid profile name {name!r}: must match {PROFILE_NAME_PATTERN}")
+    return args
 
 
 def main():
     args = parse_args()
-    caches = {profile: ProfileCache(profile) for profile in args.allow}
+    lock_path = os.path.join(args.dir, "broker.lock")
+    sock_path = os.path.join(args.dir, "guest.sock")
+    # Never closed: the flock lives as long as the broker, and shows that it does.
+    try:
+        lock = os.open(lock_path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fail("another aws-broker runs")
+    except OSError as e:
+        fail(f"cannot lock {lock_path}: {e}")
+    # Under the lock a socket left here has no broker.
+    try:
+        if not stat.S_ISSOCK(os.lstat(sock_path).st_mode):
+            fail(f"{sock_path} exists and is not a socket; refusing to remove it")
+        os.unlink(sock_path)
+    except FileNotFoundError:
+        pass  # nothing to remove
+    except OSError as e:
+        fail(f"cannot remove stale socket {sock_path}: {e}")
+    try:
+        server = Server(sock_path, args.allow)
+    except OSError as e:
+        fail(f"cannot bind unix socket {sock_path}: {e}")
 
-    # Before the bind: a failure here must not leave a socket file behind.
-    wait_for_exit = register_pid_watch_event(args.watch_pid)
-
-    # Reclaiming a stale socket (probe, then unlink) and binding a new one are
-    # two steps; the lock keeps a second broker from unlinking this one's
-    # fresh socket between them.
-    lock_path = args.socket + ".lock"
-    with contextlib.ExitStack() as startup:
-        try:
-            startup.enter_context(held_flock(lock_path, wait=True))
-        except OSError as e:
-            fail(f"cannot lock {lock_path}: {e}")
-        reclaim_socket_path(args.socket)
-        reclaim_socket_path(args.control_socket)
-
-        # SIGTERM is how a replaced broker is stopped. The handler only says
-        # so; a thread started below does the exiting, because a handler runs
-        # on the main thread between any two of its instructions, and logging
-        # from there could wait for a lock that very thread holds. One that
-        # arrives during the bind waits for that thread, so the socket files
-        # are not left behind.
-        stopped = threading.Event()
-        signal.signal(signal.SIGTERM, lambda signum, frame: stopped.set())
-        bound = bind_servers(args.socket, args.control_socket, caches, args.watch_pid)
-
-    print("READY")
-    sys.stdout.flush()
-
-    devnull_fd = os.open(os.devnull, os.O_WRONLY)
-    os.dup2(devnull_fd, 1)
-    os.close(devnull_fd)
-    sys.stderr = CappedLog(args.log)
-
-    threading.Thread(
-        target=exit_on_sigterm, args=(stopped, bound.sockets), daemon=True
-    ).start()
-    threading.Thread(
-        target=wait_for_pid_exit,
-        args=(args.watch_pid, bound.sockets, wait_for_exit),
-        daemon=True,
-    ).start()
-    # yo's /health on its own thread: a mint on the guest socket must not make
-    # the broker read as unreachable.
-    threading.Thread(target=bound.control.serve_forever, daemon=True).start()
-    bound.guest.serve_forever()
+    # Installed before the fork, so no SIGTERM finds the child without it.
+    stopped = threading.Event()
+    signal.signal(signal.SIGTERM, lambda signum, frame: stopped.set())
+    # Fork before any thread, kqueue or pidfd exists: a kqueue does not survive it.
+    report_read, report_write = os.pipe()
+    child = os.fork()
+    if child == 0:
+        os.close(report_read)
+        serve(server, args, stopped, report_write)
+    os.close(report_write)
+    with os.fdopen(report_read) as report:
+        said = report.read()
+    try:
+        if said != "ok":
+            log_path = os.path.join(args.dir, "broker.log")
+            raise OSError(said or f"the broker died before it served; see {log_path}")
+        written = {"pid": child, "watch_pid": args.watch_pid}
+        written["allow"] = sorted(args.allow)
+        os.ftruncate(lock, 0)
+        os.write(lock, json.dumps(written).encode())
+    except OSError as e:
+        os.kill(child, signal.SIGKILL)
+        os.waitpid(child, 0)
+        os.unlink(sock_path)
+        fail(str(e))
+    os._exit(0)
 
 
 if __name__ == "__main__":

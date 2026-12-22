@@ -1,20 +1,7 @@
-# Host-side egress filter for the Linux host. Everything the guest sends out
-# leaves through passt, which turns a guest connection into an ordinary
-# socket on the host. libvirt starts passt and QEMU as the system user
-# yolobox-vm, so those sockets carry that uid and this table can judge them.
-# The guest cannot undo it: it is a host table, loaded before virtqemud.
-#
-# The output chain sends only packets whose socket belongs to yolobox-vm to the
-# chain `vm`, and accepts the rest by policy. It must be a positive match:
-# a packet with no full socket (kernel IPv6 neighbour discovery, MLD, IGMP,
-# kernel NFS, CIFS or WireGuard sockets) has no uid, so `meta skuid` breaks
-# the rule, and `!=` would not match it either, so those host packets would
-# fall through to the rejects. In `vm`, the host's loopback (where passt maps
-# the guest's gateway) is reachable on DNS only, and the private and
-# link-local ranges that nix/egress/yolobox-egress.nft blocks inside the guest
-# are rejected here too. Keep the two address sets equal to that file.
-# The table is defined, deleted and defined again in one file, so a reload
-# replaces it atomically and a failed load leaves the old table in place.
+# passt and QEMU run as yolobox-vm, so this host table judges the guest's sockets, out of its
+# reach. The match on skuid must be positive: a packet with no socket (ND, MLD, kernel NFS or
+# WireGuard) has no uid, and `!=` would drop the host's own into the rejects.
+# Keep the address sets equal to nix/egress/yolobox-egress.nft.
 
 table inet yolobox-host {}
 delete table inet yolobox-host

@@ -1,29 +1,22 @@
-"""Behaviour of nix/display/yolobox-xvfb.sh, run for real under bash.
-
-A fake `Xvfb` writes a display number to the descriptor it is given with
--displayfd, as the real one does once it accepts connections, then waits on a
-fifo until it is released. A fake `systemd-notify` logs what it was asked and
-releases it, so the test reads an order of events, not a delay.
+"""nix/display/yolobox-xvfb.sh under bash, with a fake Xvfb that writes its
+display number to -displayfd once ready, then waits on a fifo that a fake
+systemd-notify releases. The test reads the order of events, not a delay.
 """
 
 import os
 import unittest
 
-from shell_harness import ShellCase, REPO
+from shell_harness import REPO, ShellCase
 
 SCRIPT = REPO / "nix" / "display" / "yolobox-xvfb.sh"
-
-FAKE_XVFB = """#!/bin/sh
-echo "$*" > "$FAKE_XVFB_ARGS"
-fd=$(echo "$*" | sed 's/.*-displayfd \\([0-9]*\\).*/\\1/')
-echo "$FAKE_XVFB_NUMBER" >&"$fd"
-read -r _ < "$FAKE_XVFB_RELEASE"
-"""
-
-FAKE_NOTIFY = """#!/bin/sh
-echo "$*" >> "$FAKE_NOTIFY_LOG"
-echo released > "$FAKE_XVFB_RELEASE"
-"""
+FAKE_XVFB = (
+    '#!/bin/sh\necho "$*" > "$FAKE_XVFB_ARGS"\n'
+    "fd=$(echo \"$*\" | sed 's/.*-displayfd \\([0-9]*\\).*/\\1/')\n"
+    'echo "$FAKE_XVFB_NUMBER" >&"$fd"\nread -r _ < "$FAKE_XVFB_RELEASE"\n'
+)
+FAKE_NOTIFY = (
+    '#!/bin/sh\necho "$*" >> "$FAKE_NOTIFY_LOG"\necho released > "$FAKE_XVFB_RELEASE"\n'
+)
 
 
 class TestXvfbAnnouncesReadiness(ShellCase):
@@ -46,13 +39,11 @@ class TestXvfbAnnouncesReadiness(ShellCase):
     def run_xvfb(self, number):
         return self.run_bash(SCRIPT, env={"FAKE_XVFB_NUMBER": number})
 
-    def test_systemd_is_told_ready_once_xvfb_reports_the_expected_display(self):
+    def test_systemd_is_told_ready_on_the_expected_display_only(self):
         result = self.run_xvfb("0")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.notify_log.read_text().split(), ["--ready"])
-        args = self.args_log.read_text()
-        self.assertIn("-nolisten tcp", args)
-        self.assertIn("-xkbdir /xkb", args)
+        self.assertIn("-nolisten tcp", self.args_log.read_text())
 
     def test_a_display_other_than_the_expected_one_is_refused_and_never_ready(self):
         for number in ("1", "", "lizard"):
@@ -62,14 +53,17 @@ class TestXvfbAnnouncesReadiness(ShellCase):
                 self.assertIn("not :0", result.stderr)
                 self.assertFalse(self.notify_log.exists())
 
-    def test_a_missing_setting_is_refused_by_name(self):
+    def test_a_setting_that_is_unset_or_empty_is_refused_by_name(self):
         for name in ("YOLOBOX_XVFB_DISPLAY", "YOLOBOX_XVFB_XKBDIR"):
-            with self.subTest(name=name):
-                value = self.env.pop(name)
-                result = self.run_xvfb("0")
-                self.env[name] = value
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(name, result.stderr)
+            for value in (None, ""):
+                with self.subTest(name=name, value=value):
+                    saved = self.env.pop(name)
+                    if value is not None:
+                        self.env[name] = value
+                    result = self.run_xvfb("0")
+                    self.env[name] = saved
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(name, result.stderr)
 
 
 if __name__ == "__main__":

@@ -1,80 +1,38 @@
 #!/usr/bin/env bash
-# libvirt qemu hook: keep yolobox-vm's ACL on the passt socket directory.
-# It lives at /etc/libvirt/hooks/qemu.d/50-yolobox-passt.
+# libvirt qemu hook (/etc/libvirt/hooks/qemu.d/50-yolobox-passt): keeps yolobox-vm's ACL entry
+# on the passt directory, whose mask libvirt cuts when it starts another passt domain.
 #
-# libvirt runs passt under the domain's DAC label, yolobox-vm, in a directory
-# it owns as qemu. The ACL entry granted to yolobox-vm lets it bind there, but
-# libvirt recomputes the directory's ACL mask whenever it starts another passt
-# domain, and the entry is only as wide as the mask. So the fixed setfacl below
-# runs before a yolobox domain starts, and after any domain starts or is
-# released.
-#
-# libvirt calls this as `HOOK <domain> <operation> <sub-operation> <extra>`,
-# with the domain XML on stdin. The XML is only searched for the yolobox
-# namespace; no value from it reaches a command. Nothing is printed on stdout:
-# for some operations libvirt reads stdout as a replacement XML. The hook never
-# calls virsh, because libvirt holds the domain while a hook runs.
+# `HOOK <domain> <operation> <sub-operation> <extra>`, XML on stdin. No XML value reaches a
+# command, nothing goes to stdout (libvirt reads it as XML), and no virsh: it would deadlock.
 set -Eeuo pipefail
 
-# Test seams: the tests put a fake setfacl and stat first and point at a
-# directory of their own. libvirt passes no PATH and sets neither variable.
+# Test seams; libvirt passes no PATH.
 PATH="${YOLOBOX_HOOK_PATH:-/usr/sbin:/usr/bin:/sbin:/bin}"
 readonly PASST_DIR="${YOLOBOX_HOOK_PASST_DIR:-/run/libvirt/qemu/passt}"
 readonly VM_USER="yolobox-vm"
 readonly DOMAIN_NS="https://github.com/aka-rider/yolobox"
-# libvirt's own account, which creates the directory; the host's tmpfiles rule
-# for it names the same owner.
-readonly DIR_OWNER="qemu"
 
-# The fixed setfacl, run as root on a directory that qemu owns. It is applied
-# only to the directory itself (-P: never through a symlink) and only when
-# that directory is a real one owned by qemu: a symlink or another owner there
-# means something other than libvirt made it, and granting yolobox-vm rwx on
-# whatever it points at would hand that account a host path. On failure it says
-# so on stderr, which libvirt logs, and returns non-zero: the caller decides
-# what that failure stops.
+# Root on a qemu-owned path: a symlink or another owner was not made by libvirt, and rwx on its
+# target would hand yolobox-vm a host path.
 fix_acl() {
-    local owner
-    # Until libvirt or the boot-time tmpfiles rule has made it, on a new host,
-    # the directory does not exist; there is nothing to fix then.
+    # Not made yet on a new host.
     [ -e "${PASST_DIR}" ] || [ -L "${PASST_DIR}" ] || return 0
-    if [ -L "${PASST_DIR}" ] || ! [ -d "${PASST_DIR}" ]; then
-        printf 'yolobox passt hook: %s is not a directory (a symlink?), not touching its ACL during %s %s of %s\n' \
-            "${PASST_DIR}" "$2" "$3" "$1" >&2
+    if [ -L "${PASST_DIR}" ] || [ ! -d "${PASST_DIR}" ] ||
+        [ "$(stat -c %U "${PASST_DIR}")" != qemu ]; then
+        printf 'yolobox passt hook: %s is not a directory qemu owns, not touching it\n' \
+            "${PASST_DIR}" >&2
         return 1
     fi
-    owner=$(stat -c %U "${PASST_DIR}")
-    if [ "${owner}" != "${DIR_OWNER}" ]; then
-        printf 'yolobox passt hook: %s is owned by %s, not %s, not touching its ACL during %s %s of %s\n' \
-            "${PASST_DIR}" "${owner}" "${DIR_OWNER}" "$2" "$3" "$1" >&2
-        return 1
-    fi
-    if ! setfacl -P -m "u:${VM_USER}:rwx,m::rwx" "${PASST_DIR}"; then
-        printf 'yolobox passt hook: setfacl on %s failed during %s %s of %s\n' \
-            "${PASST_DIR}" "$2" "$3" "$1" >&2
-        return 1
-    fi
+    setfacl -P -m "u:${VM_USER}:rwx,m::rwx" "${PASST_DIR}" && return
+    printf 'yolobox passt hook: setfacl on %s failed\n' "${PASST_DIR}" >&2
+    return 1
 }
 
-main() {
-    local domain=${1:-} operation=${2:-} sub=${3:-} xml
-    # Read the whole XML, so libvirt never writes into a closed pipe.
-    xml=$(cat)
-    case "${operation} ${sub}" in
-    "prepare begin")
-        # A yolobox domain whose passt could not bind should not start: loud.
-        if [[ ${xml} == *"${DOMAIN_NS}"* ]]; then
-            fix_acl "${domain}" "${operation}" "${sub}" || exit 1
-        fi
-        ;;
-    "started begin" | "release end")
-        # Any domain, often not ours: a failure is logged, never turned into
-        # a failed start, or a hook left behind with yolobox-vm deleted would
-        # stop every VM on the host from starting.
-        fix_acl "${domain}" "${operation}" "${sub}" || true
-        ;;
-    esac
-    exit 0
-}
-
-main "$@"
+# Read it all, so libvirt never writes into a closed pipe.
+xml=$(cat)
+case "${2:-} ${3:-}" in
+# Our domain could not bind without it.
+"prepare begin") [[ ${xml} != *"${DOMAIN_NS}"* ]] || fix_acl ;;
+# Any domain: a leftover hook must never stop every VM on the host from starting.
+"started begin" | "release end") fix_acl || true ;;
+esac

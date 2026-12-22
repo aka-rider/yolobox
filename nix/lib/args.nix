@@ -1,68 +1,51 @@
-# What every box module shares, as the one module argument `yolobox`, and the
-# facts the box renders for its shell scripts (base.nix writes them to
-# /etc/yolobox/facts.sh). `facts` is facts.json at the repo root, the one
-# spelling of every literal yo, the box and the scripts share.
+# What every module shares: `yolobox`, the box's scripts, and facts.json rendered for them.
 { lib, pkgs, facts, ... }:
-let
-  display = ":0";
-
-  # One fact as the words of its YOLOBOX_<KEY> line: a string or an integer as
-  # itself, a list as its words, a map of strings as key:value words. Any
-  # other shape has no rendering the shell scripts read, and is refused.
-  renderFact = key: value:
-    if builtins.isString value || builtins.isInt value then toString value
-    else if builtins.isList value && builtins.all builtins.isString value then lib.concatStringsSep " " value
-    else if builtins.isAttrs value && builtins.all builtins.isString (lib.attrValues value) then
-      lib.concatStringsSep " " (lib.mapAttrsToList (k: v: "${k}:${v}") value)
-    else throw "facts.json: ${key} is ${builtins.typeOf value}, which has no YOLOBOX_${lib.toUpper key} rendering (string, integer, list of strings, or map of strings)";
-in
+let display = ":0"; in
 {
   options.yolobox.facts = lib.mkOption {
     type = lib.types.attrsOf lib.types.str;
-    default = { };
-    description = "Facts of the box, one KEY=value line each, shell-quoted into /etc/yolobox/facts.sh.";
+    description = "Facts of the box, shell-quoted into /etc/yolobox/facts.sh.";
+  };
+  options.yolobox.scripts = lib.mkOption {
+    type = lib.types.attrsOf lib.types.raw;
+    description = "Scripts by name: `src`, one file or several, and writeShellApplication's arguments.";
+    apply = lib.mapAttrs (name: script: pkgs.writeShellApplication ({
+      inherit name;
+      text = lib.concatMapStrings builtins.readFile (lib.toList script.src);
+    } // removeAttrs script [ "src" ]));
   };
 
+  # A box's own /etc/yolobox/local.nix may use these too, so a changed name or argument breaks
+  # that box's next rebuild.
   config._module.args.yolobox = {
-    # The agent's environment, applied identically to every agent process: the
-    # herdr server and its panes, and every agent login shell. Most of them
-    # start without a login shell, so a variable set only in shell init would
-    # miss them. The operator's shells carry none of it.
+    inherit display;
+
+    # Set for every agent process: most start without a login shell.
     agentEnv = {
       DISPLAY = display;
       SSH_AUTH_SOCK = facts.agent_auth_sock;
       AWS_CONFIG_FILE = "${facts.agent_home}/.config/yolobox/aws-config";
-      # pi emits OSC 52 only with SSH_* set or no DISPLAY; herdr panes have
-      # neither, so opt in (pi >= 1.2.0).
+      DOCKER_HOST = "unix:///run/user/${toString facts.agent_uid}/podman/podman.sock";
+      # pi emits OSC 52 only when told to here: panes have no SSH_* and do have DISPLAY.
       PI_CLIPBOARD_OSC52 = "1";
     };
-    # The X display the agent's units and shells draw on.
-    inherit display;
 
-    # A unit of the agent's user manager. Without ConditionUser the operator's
-    # user manager would run it too.
-    agentUnit = unit: lib.recursiveUpdate { unitConfig.ConditionUser = facts.agent_user; } unit;
+    # Without ConditionUser the operator's user manager would run it too.
+    agentUnit = lib.recursiveUpdate { unitConfig.ConditionUser = facts.agent_user; };
 
-    # tmpfiles rules that link files into the agent's home without home-manager.
-    # The "d" rules own every parent directory as the agent first, or tmpfiles
-    # creates them root-owned and refuses the leaf as an unsafe path
-    # transition. The links belong to the agent too: with "-" tmpfiles makes
-    # them root's. The rules also run on `switch` (systemd-tmpfiles-resetup),
-    # force-replacing the "L+" links.
+    # The "d" rules own each parent as the agent, else tmpfiles creates them as root and refuses
+    # the link as an unsafe path transition. A "-" owner would make the link root's.
     agentHomeTmpfiles = { dirs, links ? [ ] }:
       map (d: "d ${facts.agent_home}/${d} 0755 ${facts.agent_user} users -") dirs
       ++ map (l: "L+ ${facts.agent_home}/${l.path} - ${facts.agent_user} users - ${l.argument}") links;
 
-    # One herdr build for the server unit and the harness installer.
     herdrPkg = pkgs.callPackage ../pkgs/herdr-bin.nix { };
   };
 
-  # Every fact, as YOLOBOX_<KEY>=value for the shell scripts; a list is its
-  # words space-separated. hardening.nix adds the values it computes from the
-  # evaluated config.
-  config.yolobox.facts = lib.mapAttrs'
-    (key: value: lib.nameValuePair
-      ("YOLOBOX_" + lib.toUpper key)
-      (renderFact key value))
-    facts;
+  # A string or integer as itself, a list as its words, a map of strings as key:value words.
+  config.yolobox.facts = lib.mapAttrs' (key: value: {
+    name = "YOLOBOX_" + lib.toUpper key;
+    value = toString
+      (if lib.isAttrs value then lib.mapAttrsToList (k: v: "${k}:${v}") value else value);
+  }) facts;
 }

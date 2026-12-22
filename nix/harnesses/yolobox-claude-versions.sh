@@ -1,12 +1,14 @@
-#!/usr/bin/env bash
-# Lists the installed claude versions, oldest first: an executable file whose
-# name is a version (2.1.268, 2.2.0-beta.1) directly under the versions
-# directory. The installer drops a download under a temporary name first, and
-# nothing else may be picked or pruned. Extra find tests go in "$@". No
-# versions directory is no install; any other find error is shown.
-# CLAUDE_VERSIONS_DIR and CLAUDE_VERSION_RE are set by the build.
+# shellcheck shell=bash
+# Prepended by the build to the launcher, keeper and installer.
 
-[ -d "$CLAUDE_VERSIONS_DIR" ] || exit 0
-find "$CLAUDE_VERSIONS_DIR" -maxdepth 1 -type f -perm -u+x \
-    -regextype posix-extended -regex ".*/$CLAUDE_VERSION_RE" "$@" -printf '%f\n' |
-    LC_ALL=C sort -V
+# Installed claude versions, oldest first: executables named as a version, so a download under
+# a temporary name is never picked or pruned. "$@" is a find test, -true for all.
+claude_versions() (
+    [ -d "$CLAUDE_VERSIONS_DIR" ] || return 0
+    # The launcher runs with a project shell's PATH, whose find and sort may not be GNU's.
+    PATH="$CLAUDE_VERSIONS_PATH:$PATH"
+    find "$CLAUDE_VERSIONS_DIR" -maxdepth 1 -type f -perm -u+x \
+        -regextype posix-extended -regex '.*/[0-9]+(\.[0-9]+)*(-[A-Za-z0-9.]+)?' "$@" \
+        -printf '%f\n' |
+        LC_ALL=C sort -V
+)

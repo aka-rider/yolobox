@@ -39,6 +39,8 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
 FACTS = json.loads((REPO / "facts.json").read_text())
 BASH = ["bash", "-o", "errexit", "-o", "nounset", "-o", "pipefail"]
 # CI sets it to 1: its runner has every tool a test names, so a test that would
@@ -326,26 +328,6 @@ def is_gnu(tool: str) -> bool:
     return probe.returncode == 0 and "GNU" in probe.stdout
 
 
-def bash_version() -> tuple:
-    """The (major, minor) of the bash on PATH; (0, 0) when there is none. A
-    bash that hangs, fails or prints anything but two numbers is an error
-    naming what it did, never a version."""
-    argv = ["bash", "-c", 'echo "${BASH_VERSINFO[0]} ${BASH_VERSINFO[1]}"']
-    try:
-        probe = subprocess.run(argv, capture_output=True, text=True, timeout=20)
-    except FileNotFoundError:
-        return (0, 0)
-    except subprocess.TimeoutExpired:
-        raise RuntimeError("%r did not answer within 20 s" % argv)
-    words = probe.stdout.split()
-    if probe.returncode != 0 or len(words) != 2 or not all(w.isdigit() for w in words):
-        raise RuntimeError(
-            "%r exited %d and printed %r, not a major and a minor version"
-            % (argv, probe.returncode, probe.stdout + probe.stderr)
-        )
-    return (int(words[0]), int(words[1]))
-
-
 class ShellCase(unittest.TestCase):
     """A scratch directory `tmp` with `bin_dir` of fakes first on `env["PATH"]`."""
 
@@ -374,6 +356,13 @@ class ShellCase(unittest.TestCase):
         path.write_text(text)
         path.chmod(0o755)
         return path
+
+    def lines(self, path):
+        """The lines of a log a fake writes; none when it was never written."""
+        return path.read_text().splitlines() if path.exists() else []
+
+    def assertExit(self, result, code):
+        self.assertEqual(result.returncode, code, result.stderr)
 
     def run_bash(self, script, *args, env=None, **kwargs):
         """Run `script` under bash with the three options, `env` over self.env."""

@@ -1,171 +1,179 @@
 # Constitution
 
-The rules for changing this repo. Each rule is followed by the reason it exists, so you can tell when it stops applying. Read this before your first change, after `AGENTS.md`.
+The rules for changing this repo. A reason tells you when a rule stops applying. Read `AGENTS.md` first.
 
 ## Before you start
 
-- ALWAYS find out whether you run on the host or in the guest before you run anything. `uname` says `Linux` on a Linux host and in the guest alike. Only the guest has `yolobox-guest` and `/etc/yolobox/version`, and only a host has `yo`.
+- ALWAYS find out whether you are on the host or in the guest before you run anything. `uname` may say `Linux` in both. Only the guest has `yolobox-guest`, and only a host has `yo`.
 
 ## Versions and design
 
-- ALWAYS treat the latest `yo` and the box it builds as the only version that exists. A box is disposable. Solve any incompatibility between `yo`, the guest, a Lima instance, a libvirt domain or the broker with `yo destroy --yes && yo bootstrap`, never with compatibility code. Every branch for an older box is a state nobody tests.
-- ALWAYS bump the major version for a breaking change. The release note is where an operator learns that the cure is a new box.
-- ALWAYS keep the seed image's first bootstrap working: a plaintext root, no `yolobox-guest`, no agent account, no version stamp. Such a box is not bootstrapped yet. It is not an older version, and every new box passes through that state.
-- ALWAYS make `yo` define the box, not judge and repair it. Declare the desired state idempotently, or refuse with one message that names the one command to run. Inferring a state from exit codes and picking among repairs multiplies the states that can go wrong.
-- ALWAYS decide a state only from an answer that names it: a banner word, a stamp, or one word of a closed set the probe prints. NEVER decide it from an absence, a bare exit code or an error that other failures share. Give every classifier an outcome for an answer it has no name for, and show that answer in its own words. A missing mark, ssh's silent 255, a failing `cat`, `dig`'s 0 and `sudo test -e`'s 1 each also mean something else. Only one state is read off an absence: an ssh banner with neither mark. It counts only in the safe direction, so such a banner gets the operator's login alone, never `root` or the passphrase.
-- ALWAYS run every check that can refuse a command before the command's first step that changes the box or the host. A refusal after a step leaves a half-done state nobody chose.
-- ALWAYS build each remedy `yo` prints in one place. Test it by running the printed command against fakes from every state that prints it. A remedy that does not run is a second refusal.
-- ALWAYS write a file another process or a later run reads atomically: a sibling temporary file, fsync, rename, fsync the directory, and remove the temporary file on failure. A reader must never see half a file.
-- ALWAYS judge a name, path, address or rule by fullmatch, whole words or parsed membership, NEVER by substring, prefix or `re.search`. A search accepts whatever merely contains the name.
-- ALWAYS prefer the trivial implementation, and delete when in doubt. Fewer states, branches and parsers leave less to break.
-- ALWAYS spell a literal that more than one language reads (uids, account names, socket paths, the LUKS names, exit codes, ports) once, in `facts.json`. nix reads it with `fromJSON`, Python with `json`, and the shell scripts source the `/etc/yolobox/facts.sh` that nix renders from it. Two spellings drift.
-- ALWAYS route repeated logic through one chokepoint. Push branching up into the caller, and hand helpers whole batches. A fix then lands once.
-- NEVER write dead code, a wall-clock sleep that orders events, or a sentence-long comment that justifies a workaround. A sleep is a race with a timeout, and a workaround that needs a paragraph is wrong code.
+- ALWAYS treat the latest `yo` and the box it builds as the only version. Solve an incompatibility with `yo destroy --yes && yo bootstrap`, never with compatibility code, which keeps states nobody tests.
+- ALWAYS bump the major version for a breaking change, so the release note can tell the operator what to do.
+- ALWAYS keep the seed image's first bootstrap working (plaintext root, no `yolobox-guest`, no agent account, no stamp). Every new box passes through it.
+- ALWAYS make `yo` define the box, not judge and repair it: declare the state idempotently, or refuse with one message that names one command.
+- ALWAYS decide a state from an answer that names it: a banner word, a stamp, a word of a closed set. An exit code that failures share proves nothing, so show an unknown answer in its own words. An absence may lead only to a wait, a refusal, a polite stop or the operator's login, never to `root` or the passphrase.
+- ALWAYS run every check that can refuse before the first step that changes the box or the host, or a refusal leaves it half done.
+- ALWAYS build each remedy `yo` prints in one place, and test that it works from every state that prints it.
+- ALWAYS write a file that another process or run reads atomically (a test enforces it). `broker.lock` is the exception, since it is the lock itself.
+- ALWAYS judge a name, path, address or rule by fullmatch, whole words or parsed membership, NEVER by substring, prefix or `re.search`, which accept whatever contains the name.
+- ALWAYS prefer the trivial implementation, and delete when in doubt.
+- ALWAYS spell a literal that several languages read once, in `facts.json` (tests compare files that cannot read it).
+- ALWAYS route repeated logic through one chokepoint. Push branching up, and hand helpers whole batches.
+- NEVER write dead code, a wall-clock sleep that orders events, or a sentence-long comment that justifies a workaround.
 
-## Documentation and comments
+## State and sequences
 
-- ALWAYS keep the documentation to three files: `README.md` for the operator, `AGENTS.md` for a developer, this file for the rules. `CLAUDE.md` only names them. `TODO.md` is not documentation. It lists the upstream changes the repo waits on. A change updates the three in the same commit, because a doc that lags the code teaches the wrong thing.
-- NEVER point at another document from code, a comment, a runtime message or an assertion message. State the fact in place. The reader of an error has no checkout, and a pointer rots when its target moves.
-- NEVER write a `file:line` reference or an `X.md#anchor` link anywhere. Lines and headings move with every edit.
-- NEVER write one operator's machine, network, vaults, providers or projects into a tracked file. The repo is generic. A box's own setup lives in its `/etc/yolobox/local.nix`.
-- NEVER cite a commit hash, or a past tag or version, as provenance or as an era boundary in a tracked file. History gets rewritten and tags get deleted. Hashes of other repos and pinned action SHAs are exempt.
-- ALWAYS keep `TODO.md` to open items that wait on an upstream change, each with its link. The change that finds a bug or debt in this repo fixes it.
+- NEVER turn what the box shows into a `State` outside `lifecycle.observe()`, because two classifiers disagree.
+- ALWAYS make every sequence safe to run again: each step checks whether its result exists, then does it. Running the command again then replaces undo and resume code.
+
+## Documentation
+
+- ALWAYS keep the documentation to `README.md` (operator), `AGENTS.md` (developer) and this file (rules), and update them in the commit that changes what they say. `CLAUDE.md` only names them.
+- NEVER point at another document from code, a comment or a message. The reader may have no checkout.
+- NEVER write a `file:line` reference or an `X.md#anchor` link. Both move.
+- NEVER write one operator's machine, network, vaults, providers or projects into a tracked file. A box's own setup lives in `/etc/yolobox/local.nix`.
+- NEVER cite a commit hash, past tag or version as provenance or an era boundary, since history gets rewritten. Other repos' hashes and pinned action SHAs are exempt.
+- ALWAYS keep `TODO.md` to open items that wait on upstream, each with its link. The change that finds a bug here fixes it.
 
 ## Tests
 
-- ALWAYS test behaviour through a public interface: a function, a command, a script run under bash with fakes. A test that restates the code (a constant equals its literal, an argv equals the concatenation the function does) proves nothing. Delete it.
-- ALWAYS test the extremes (empty, zero, negative, huge, malformed) and the happy path once.
-- NEVER let a test reach the operator's real home. Every test module imports `tests/shell_harness.py`, which points `$HOME` at a scratch directory and fails a test that opens, lists or connects to anything under the real one. Otherwise a test talks to the operator's 1Password agent, ssh config and boxes, and passes or fails by what they hold.
-- NEVER let a unit test depend on the host OS, a hypervisor or a running box. Skip cleanly when a tool is missing, and never assert that it is present, so the suite runs on a Mac, a Linux PC and CI alike. CI fails a test that skips although its runner has the tool, because there the skip hides a broken probe.
-- ALWAYS flip each new test and watch it fail. Run every live check beside a positive control through the same path. Make a probe ask a question only its target can answer, one layer at a time. A check that cannot fail, or that fails for reasons of its own, proves nothing.
+- ALWAYS test behaviour through a public interface (`cli.entry`, or a script under bash with fakes). Delete a test that restates the code.
+- NEVER patch `yolobox_cli` in a contract test, only the standard library, so that code can change and tests hold.
+- ALWAYS test the extremes (empty, zero, negative, huge, malformed), and the happy path once.
+- NEVER let a test reach the operator's real home, with its 1Password agent and boxes. Every test module imports `tests/shell_harness.py`, which enforces it.
+- NEVER let a unit test depend on the host OS, a hypervisor or a running box. Skip when a tool is missing. CI fails a skip, which would hide a broken probe.
+- ALWAYS flip each new test and watch it fail. Run a live check beside a positive control through the same path, one layer at a time, asking what only the target can answer.
 
 ## The VM
 
-- ALWAYS keep the VM rebuildable from this repo alone, plus `/etc/yolobox/local.nix` and what it imports. That file is the one per-box input. Any other hand setup after creation is lost with the box.
-- ALWAYS keep the mount layout identical to the shipped nixos-lima image (`/boot` is the ESP), except `/` on LUKS. Any other divergence makes every fresh instance migrate mounts before its first switch.
-- ALWAYS keep `boot.loader.grub.configurationLimit = 1`. The ESP is 249 MiB and GRUB copies the incoming kernel before it prunes, so two retained kernels plus one incoming do not fit.
-- ALWAYS keep `restartIfChanged` false on `lima-init` and `lima-guestagent`, until the `nixos-lima` input sets it itself. Restarting the guest agent breaks every port Lima forwards until the VM restarts.
-- ALWAYS treat `lima/yolobox.yaml` as read once, at creation. An existing instance changes only through `limactl edit` while stopped, or by being recreated.
-- NEVER let Lima mirror a guest UDP listener, a guest port outside 1024-49151, or a known OAuth callback port onto the host. A mirrored tailscaled port took a host's own Tailscale port, port 68 intercepts the host's DHCP, and a squatted callback port receives a host login.
-- ALWAYS keep `vmType`, `propagateProxyEnv: false`, `ssh.loadDotSSHPubKeys: false`, `ssh.overVsock: false` and `user.uid: 501` pinned in `lima/yolobox.yaml`. Lima's defaults leak the Mac's proxy variables and every `~/.ssh/*.pub` into the guest, let ssh ride vsock where the initrd cannot answer, and give the operator the Mac's uid. An sshd on vsock sees every peer as UNKNOWN. The guest's own vsock loopback reaches it, so the agent, which holds the forwarded 1Password agent, could log in as the operator.
+- ALWAYS keep the VM rebuildable from this repo plus `/etc/yolobox/local.nix` and its imports. Other hand setup is lost with the box.
+- ALWAYS keep the mount layout of the shipped nixos-lima image (`/boot` is the ESP), except `/` on LUKS, or every new instance must migrate mounts.
+- ALWAYS keep `boot.loader.grub.configurationLimit = 1`, because the 249 MiB ESP cannot hold more.
+- ALWAYS keep `restartIfChanged` false on `lima-init` and `lima-guestagent` until `nixos-lima` does, or a switch breaks Lima's port forwards.
+- ALWAYS treat `lima/yolobox.yaml` as read once, at creation. Change an existing instance with `limactl edit` while stopped, or recreate it.
+- NEVER let Lima mirror guest UDP, a port outside 1024-49151 or a known OAuth callback port (a test enforces it). The host would lose its own ports or receive a login.
+- ALWAYS keep `vmType`, `propagateProxyEnv: false`, `ssh.loadDotSSHPubKeys: false`, `ssh.overVsock: false`, no mounts and `user.uid: 501` pinned (a test enforces it). The defaults leak Mac settings into the guest, and vsock ssh lets the agent log in as the operator.
 
 ## Disk encryption
 
-- ALWAYS keep `/` on LUKS2, unlocked only by `yo` through the initrd's sshd. The image file on the host is otherwise plaintext in every backup and copy.
-- NEVER use the 1Password CLI (`op`) or any 1Password interface but its SSH agent socket. The CLI adds a session token any process can reuse. The agent hands out signatures, never keys, and names the asking application.
-- NEVER store a secret on disk, on the host or in the guest: no key file, passphrase, signature, token or initrd host key. Secrets travel over sockets and stdin and live in memory. `yo` derives the passphrase on demand, and the initrd generates its host key per boot.
-- NEVER change `LUKS_SIGN_DATA`, `LUKS_KDF_INFO` or `derive_luks_passphrase`. Together they are the passphrase of every existing disk, and there is no recovery slot.
-- NEVER approve a 1Password prompt for `yolobox-disk` outside your own `yo up`, `yo bootstrap` or `yo disk-grow`. The same agent is forwarded into every agent session, and one approved signature is the disk passphrase. A forwarded agent on a host without 1Password (`ssh -A host yo up`, in an ssh session only: a desktop's local agent never stands in) counts as your own `yo up`, since the signature is asked of your own device. NEVER forward that agent onward into a box: the host declares no 1Password forward for it and `yo ssh` offers no `ForwardAgent`.
-- ALWAYS grow the encrypted root with `yo disk-grow`, never with `autoResize`. `cryptsetup resize` needs the passphrase, which only `yo` holds.
-- ALWAYS list an initrd script's tools in `inputs` in `nix/luks/apps.nix`. The initrd's `storePaths` copies their bin directories. The initrd builder follows ELF dependencies only, and a missing tool shows up as a box stuck in its initrd.
-- NEVER create or chmod anything under `/run/yolobox` from the initrd. The directory survives switch-root and holds the agent's sockets.
-- ALWAYS label the disk last when the in-place encryption finishes, and encrypt only a plain ext4 root. The label is the proof that the disk is done. A LUKS disk without it is someone else's or half-done, and nothing may ever touch it.
-- ALWAYS keep `PerSourcePenalties no` ahead of `Match` in the initrd's sshd config. Lima's readiness loop fails as an invalid user every 3 s from `yo`'s own address, and a global keyword after `Match` makes sshd refuse its config.
+- ALWAYS keep `/` on LUKS2, unlocked only by `yo` through the initrd's sshd. Otherwise the image is plaintext in every backup.
+- NEVER use the `op` CLI or any 1Password interface but its SSH agent socket, which hands out signatures, never keys, and names the asking application.
+- NEVER store a secret on disk, on host or guest: key file, passphrase, signature, token or initrd host key.
+- NEVER change `LUKS_SIGN_DATA`, `LUKS_KDF_INFO` or `derive_luks_passphrase`. They make every existing passphrase, and there is no recovery slot.
+- NEVER approve a `yolobox-disk` prompt outside your own `yo up`, `yo bootstrap` or `yo disk-grow`, since one signature is the passphrase. `ssh -A host yo up` to a host without 1Password counts as your own, and a forwarded agent stands in only inside an ssh session. NEVER pass that forwarded agent on into a box.
+- ALWAYS grow the root with `yo disk-grow`, never `autoResize`. Only `yo` holds the passphrase.
+- ALWAYS list an initrd script's tools in `inputs` in `nix/luks.nix`. A missing one leaves the box stuck.
+- NEVER create or chmod under `/run/yolobox` from the initrd. The directory survives switch-root and holds the agent's sockets.
+- ALWAYS label the disk last in the in-place encryption, and encrypt only a plain ext4 root (tests enforce both), so a half-done disk or someone else's is never touched.
+- ALWAYS keep `PerSourcePenalties no` ahead of `Match` in the initrd's sshd config, so Lima's failing readiness probe cannot lock out `yo`.
 
 ## Accounts
 
-- NEVER give the agent uid 501, `wheel`, `nix.settings.trusted-users`, a sudoers rule, or the role of Lima's cidata account. 501 is the operator's uid, and `lima-init` adds its cidata account to `wheel` on every boot, after activation.
+- NEVER give the agent uid 501, `wheel`, `trusted-users`, sudoers or Lima's cidata account. `lima-init` adds the cidata account to `wheel` on every boot.
 - NEVER give `agent` or `root` a usable password. `passwd -l` runs on every activation, because `hashedPassword` applies only when an account is created.
-- NEVER grant `CAP_SYS_PTRACE` to anything the agent can run. It ignores uids, so it attaches to root's processes. Same-uid debugging comes from `kernel.yama.ptrace_scope = 0`.
-- NEVER enable a setuid or capability wrapper, or give the agent a group, beyond the fixed lists in `hardening.nix`. Every wrapper is a path to root, and the journal groups read the operator's `sudo` command lines. The eval-time assertion fails any other.
-- ALWAYS keep `security.sudo.execWheelOnly = true`. The agent should not even be able to exec the setuid `sudo` wrapper.
-- NEVER add a direnv hook or an `.envrc` loader to the box. An `.envrc` is code the agent writes, and the operator would run it with `sudo` on the first `cd`.
-- ALWAYS run the agent's user units as the agent's own user units, never system units with `User=agent`. A system unit logs to the system journal, which the agent must not read.
+- NEVER grant `CAP_SYS_PTRACE` to anything the agent can run, or it attaches to root's processes. `ptrace_scope = 0` covers same-uid debugging.
+- NEVER enable a setuid or capability wrapper or give the agent a group beyond the lists in `hardening.nix`, and ALWAYS keep `execWheelOnly = true`. An assertion checks the names and the groups, and the module forces the rest. Each is a path to root or to the operator's journal.
+- NEVER add a direnv hook or `.envrc` loader. The agent writes the file, and the operator would run it with `sudo`.
+- ALWAYS run the agent's units as user units, never `User=agent` system units, which log to a journal the agent must not read.
 
 ## SSH and identities
 
-- ALWAYS give each ssh role a `ControlPath` of its own that no other tool uses (Lima's hostagent keeps `ssh.sock`). OpenSSH never re-checks the login user on a multiplexed connection, so `-o User=agent` over the operator's master runs as the operator. A master another tool opened carries none of `yo`'s forwards.
-- ALWAYS reach 1Password in the guest through a reverse unix-socket forward proxied to an agent-owned socket, never through `ForwardAgent` in a shared config. A forward in the shared file would reach every role `yo` spawns, editors included.
-- ALWAYS limit `yo ssh`'s `ForwardAgent` (and the `IdentityAgent` ssh needs before it forwards anything) to its own command line over `ControlPath=none`. A forward on a shared master outlives its pane.
-- ALWAYS verify the guest's host key from the instance's `known_hosts`, with `NoHostAuthenticationForLocalhost no` first in the ssh config. A changed key must surface as ssh's own refusal, never as a silent rewrite, which would hand the forwarded agent to whatever holds the port. The fetch that writes the pin first proves that the listener is the VM's, with the same proof as the initrd's gate (`sshx.proved_ssh_facts()`). It then dials the port it proved. First contact checks no host key and offers the operator's key, so a stranger that already holds the port must not be asked, and must not have a key of its own pinned. A line from that fetch that is neither blank nor a host key fails the fetch, and nothing is written. A box on another host has no listener of this device to prove, so its first contact is trust on first use over its ssh address, and the key is pinned afterwards like any other, the first attach printing each pinned key's fingerprint for the operator to compare. Its banner is read before anything changes, and an address whose sshd does not carry the stage-2 mark is refused, since a box on another host is always bootstrapped. The box's record on this device is written only after that, and an attach that fails later removes what it wrote as `yo destroy --yes` does, so a refused attach claims no name.
-- ALWAYS offer `root`, and the passphrase, only through `unlock.initrd_endpoint()`, under the box's lock. It proves that the listener is the VM's (Lima's hostagent, or passt's account), then reads the banner. It lets through only a banner that carries the initrd's word `yolobox-initrd`. `unlock.root_argv()` proves the listener again right before each `root` login, since a port can be taken after the gate. Every other sshd (stage 2, the seed image's unmarked one, no banner) penalises a `root` login and must never see the passphrase. A missing word proves nothing, since the seed image's stage 2 has none either. A `yo` that cannot take the lock asks `root` nothing, for example `yo status` while another `yo` acts on the box.
-- ALWAYS keep the gateway in stage 2's `PerSourcePenaltyExemptList`. Admit both accounts only from the gateway, with the anti-spoof rule off `enp0s1`. Every host connection comes from that one address, and the agent holds a 1Password agent that serves the operator's key.
-- ALWAYS let the guest's ssh identity setup live in the guest. Once, a host that read paths the guest can influence followed a symlink to a private key.
-- NEVER set `IdentityAgent` unconditionally in the guest's shared ssh config, and NEVER let an rc file replace an inherited `SSH_AUTH_SOCK`. Either takes the forwarded agent away.
+- ALWAYS give each ssh role a `ControlPath` that no other tool uses (Lima has `ssh.sock`). ssh never re-checks the user on a shared connection.
+- ALWAYS bring 1Password into the guest as a reverse unix forward to an agent-owned socket, never `ForwardAgent` in a shared config.
+- ALWAYS limit `yo ssh`'s `ForwardAgent` and `IdentityAgent` to its command line over `ControlPath=none`. A forward on a shared master outlives its pane.
+- ALWAYS check the guest's host key against the instance's `known_hosts`, with `NoHostAuthenticationForLocalhost no`. Only the state probe, which forwards nothing, goes without. A changed key is ssh's refusal, never a silent rewrite.
+- ALWAYS prove that the port's listener is the VM's (hostagent or passt) directly before each `root` login and before a host-key fetch that writes the pin, which dials the proved port. That fetch offers the operator's key to whoever holds the port.
+- ALWAYS offer `root` only to a banner with `yolobox-initrd`, under the box lock, and the passphrase only to that login or to the resize of `disk-grow`. Any other sshd would receive it.
+- ALWAYS pin nothing from a fetch with a line that is neither blank nor a host key.
+- ALWAYS refuse a remote address whose banner lacks the stage-2 mark before anything changes, and print each pinned fingerprint. No listener can be proved there, so first contact is trust on first use.
+- ALWAYS keep the gateway in `PerSourcePenaltyExemptList`, and admit both accounts only from it, with its address dropped off `enp0s1` (CI checks both). All host connections come from it, and the agent can use the operator's key, so loopback must be no way in.
+- ALWAYS do the guest's ssh identity setup in the guest. A host reading guest-controlled paths follows symlinks to private keys.
+- NEVER set `IdentityAgent` unconditionally in the guest's shared config or let an rc file replace an inherited `SSH_AUTH_SOCK`. Either loses the forwarded agent.
 - NEVER copy a private key into the VM.
-- ALWAYS hand ssh a path through `sshconfig.quoted`, `sshconfig.ssh_opt` or `sshconfig.forward_path`, never `-i` or a bare string. ssh expands `%` and `${NAME}` in those paths, so a raw `$HOME` with a `%` names another file.
+- ALWAYS pass ssh a path through `sshconfig.quoted`, `ssh_opt` or `forward_path`, because ssh expands `%` and `${NAME}`.
 
 ## Network
 
-- ALWAYS keep the egress table in one constant file. Load it before the network, and reload it in place on a switch. Keep `dhcpcd` requiring its unit, and give the unit no stop hook. The table keeps the guest off the host and the LAN, and a box without it must have no network at all.
-- ALWAYS judge destinations in the egress table, never output interfaces. The output hook sees the interface of the route chosen before a DNAT, so `oifname` cannot say where a packet leaves.
-- ALWAYS keep `enp0s1` open on port 22 only. Lima's start-up wait dials port 22 over TCP, where a dropped packet is a 600 s timeout.
-- ALWAYS put a box-local route in `networking.dhcpcd.runHook`. A dhcpcd restart flushes routes a oneshot added once.
+- ALWAYS keep the egress table in one constant file, loaded before the network and reloaded in place. `dhcpcd` requires its unit, which has no stop hook (tests enforce it), so a box without the table has no network.
+- ALWAYS judge destinations there, not output interfaces, which are chosen before DNAT.
+- ALWAYS keep `enp0s1` open on port 22 only. Lima waits 600 s on a dropped port 22.
+- ALWAYS add a box-local route in `networking.dhcpcd.runHook`, since a dhcpcd restart flushes others.
 
 ## The Linux host
 
-- ALWAYS run a box on `qemu:///system` with a passt interface, never `qemu:///session`, a bridge or libvirt's `default` network. Only the system connection gives each domain its own sVirt category and a static DAC account, and a bridge gives the guest a layer 2 path to the LAN.
-- NEVER add graphics, vsock, filesystem, channel, hostdev or tpm devices, or a second interface, to `domain.xml`, and ALWAYS redefine a stopped domain from it. Each device is a path to the host that no table sees, and the template is the only shape a domain may have.
-- ALWAYS change a domain's memory or vCPUs by one `virsh define` of the rendered template while the domain is off, NEVER by several `virsh set*` calls. One define leaves libvirt the old definition or the new one, and `setmaxmem`, `setmem` and `setvcpus` each leave half a resize behind.
-- ALWAYS refuse the start of a box that was off unless its memory plus the host's 4 GiB reserve fits in `MemAvailable`, and NEVER fall back to another `/proc/meminfo` field when that one is missing. A domain has no balloon, so its qemu grows to all of its memory, and a host that runs out of memory ends in the OOM killer. `MemFree` and `MemTotal` do not say what is free to take, and a guess in place of a missing field is a start nobody judged.
-- NEVER act on a domain that lacks `yo`'s `yolobox:instance` tag for that machine. `yo destroy --yes` must not remove another tool's domain that happens to carry a box's name.
-- ALWAYS keep the `yolobox-host` nft table, `RequiredBy=virtqemud.service` on its unit and the account `yolobox-vm`, and NEVER give the unit an `ExecStop`. passt turns every guest connection into a host `connect()`, so the table, keyed on that uid, is the only layer the guest cannot undo.
-- NEVER put the passt directory's tmpfiles rule in `/etc/tmpfiles.d`. dracut copies that directory into the initrd, which has no `qemu` account, and every boot logs a failed lookup. The rule lives in `/etc/yolobox`, and `yolobox-host.service` applies it before virtqemud.
-- ALWAYS give a `portForward` the address `127.0.0.1`, and take host ports only from above the kernel's ephemeral range. Without an address, passt binds every host address. Above the range, nothing else picks the port.
-- NEVER pass the host OS into the guest. Gate each setting on the fact it needs, because the OS is wrong at the edges. An x86_64 guest runs under Lima on an Intel Mac and under libvirt on a PC.
-- NEVER write the operator's private key to a file on a Linux host. The operator is the 1Password item `yolobox-operator`, and `yo` stores only its public half.
+- ALWAYS run a box on `qemu:///system` with passt, never `qemu:///session`, a bridge or the `default` network. Only this gives sVirt separation and no layer 2 path to the LAN.
+- NEVER add graphics, vsock, filesystem, channel, hostdev, tpm or a second interface to `domain.xml`, and ALWAYS redefine a stopped domain from it. Each is a path to the host.
+- ALWAYS resize a domain by one `virsh define` while it is off, never `virsh set*`, which can half finish.
+- ALWAYS refuse to start an off box unless its memory plus 4 GiB fits `MemAvailable`, with no fallback field, or the OOM killer decides. A restart within `bootstrap` or `disk-grow` is exempt.
+- NEVER act on a domain without `yo`'s `yolobox:instance` tag naming that machine. It may be another tool's.
+- ALWAYS keep the `yolobox-host` nft table, `RequiredBy=virtqemud.service` and the account `yolobox-vm`, with no `ExecStop` (tests enforce it). It is the one layer the guest cannot undo.
+- NEVER put the passt tmpfiles rule in `/etc/tmpfiles.d` (a test enforces it). dracut copies it into an initrd without the account.
+- ALWAYS give a `portForward` address `127.0.0.1` and a host port above the ephemeral range, or passt binds every address on a contested port.
+- NEVER pass the host OS into the guest. Gate on the fact a setting needs, since x86_64 guests run under both drivers.
+- NEVER write the operator's private key to a file on Linux. It stays in the 1Password item `yolobox-operator`.
 
 ## Kernel attack surface
 
-- NEVER unblock a kernel module without saying, in a comment beside its entry, what needs it. The agent autoloads a protocol module with one `socket()` call, and the comment is how the next person learns why it was blocked.
-- NEVER block `vsock`, `virtiofs` or `binfmt_misc`, and keep `overlay`, `fuse`, `tun`, `bridge`, `veth`, `dm_crypt`, `af_alg` and `sch_fq_codel` loadable. Lima, rosetta, podman, a mesh VPN in `local.nix` and the LUKS root need them.
-- NEVER turn off unprivileged user namespaces. The Chromium sandbox, rootless podman and the nix build sandbox all create them.
-- ALWAYS mount `/proc` with `hidepid=invisible,gid=wheel` and keep `systemd-logind` in `wheel`. Otherwise the agent reads the operator's `sudo` command lines, and without the group logind stops tracking sessions.
+- NEVER unblock a kernel module without a comment beside its entry that says what needs it. One `socket()` call autoloads a protocol.
+- NEVER block `vsock`, `virtiofs` or `binfmt_misc`, and keep `overlay`, `fuse`, `tun`, `bridge`, `veth`, `dm_crypt`, `af_alg` and `sch_fq_codel` loadable. Lima, rosetta, podman, mesh VPNs and LUKS need them.
+- NEVER turn off unprivileged user namespaces. Chromium, podman and nix builds use them.
+- ALWAYS mount `/proc` with `hidepid=invisible,gid=wheel` so the agent cannot read `sudo` command lines, and keep logind in `wheel`, or it loses sessions.
 
 ## yo internals
 
-- ALWAYS keep `YO_VERSION = "dev"`, `YO_SOURCE_REV = "dev"` and `YO_LAUNCHER = ""` in `config.py` as those exact lines, once each. The nix build rewrites all three, and the brew formula rewrites the first and the last. A missed line ships a `yo` that reports `dev`, or whose ssh config hook names the launcher inside a brew keg, a path the next upgrade deletes. The nix wrapper that `YO_LAUNCHER` names is a store path, and a garbage collection can delete it too. The hook outlives it only through a profile's `bin/yo` on `PATH`, as `AGENTS.md` describes.
-- NEVER import `lima` or `libvirt` anywhere but `cli.driver_for`, and ship each host only its own driver. A host runs one driver. `remote` is no host's driver module: it ships to both, may be imported anywhere, and reaches the host's own driver only through the one `cli.chosen_box` hands it.
-- ALWAYS leave to the box's host whatever acts on a box on another host: starting, unlocking, resizing, stopping and building it. This device only attaches to the box (`yo up`) and removes its own registration (`yo destroy`). A refusal names the one command to run on the host. The type says it too: a box on another host is a `BoxAccess` and no `Hypervisor`, so code that acts on the VM asks `state.hypervisor()` and gets an error for it, never a driver method that refuses.
-- ALWAYS refuse a size flag on a box that is not off before anything changes, and name the commands that lead out of its state. A definition applies only to a box that starts, and `yo up` restarts nothing.
-- ALWAYS set `allow_abbrev=False` on every parser. Otherwise a typo's prefix reaches `--yes`.
-- ALWAYS print through `ui.out()` and `ui.err()`, and pass guest text only through `ui.shown()` or `ui.quoted_block()`. Guest output is attacker-controlled text that reaches the host's terminal. `yo` quotes only a guest session's output and prints a host tool's stderr inline, so the reader can tell whose words they are.
-- NEVER disable `services.openssh.allowSFTP`. `yo cp` uploads with scp's sftp mode, which `internal-sftp` serves, so no agent login shell runs for an upload.
-- NEVER upload a symlink with `yo cp`. `scp -r` follows it and copies the target.
-- ALWAYS unpack a `yo cp` download into a staging directory beside the destination. Let only regular files and directories land, drop control paths there, and merge only then. The guest's `tar` runs through the agent's login shell, so the agent controls the stream. A pulled tree never lands `.git`, `.hg`, `.svn`, `.jj`, `.husky`, `.envrc`, `.vscode` or `.idea`, matched case-insensitively, because the host would run them as the operator.
-- ALWAYS derive a guest path by mirroring the host's logical `$PWD` under `$HOME`, never `realpath`. Physical resolution loses the spelling the user stands in.
-- NEVER let a `yo` command target a guest path outside the guest `$HOME`, except `yo cp` under `/tmp`, where agents keep scratch output.
-- ALWAYS read, decide and act under one lock when two `yo` processes can reach the same box, master, forward, broker or host port, and read again after taking it. What another `yo` did while this one waited is in no earlier read.
-- ALWAYS take the box lock once, at the top of a command that creates, starts, unlocks, stops, rebuilds, grows or destroys the box. Hold it to the command's end, and hand its `HeldBox` to every step that must run under it. `flock` is not re-entrant across two descriptors of one process, so a nested `box_lock()` would wait on itself. It raises instead.
+- ALWAYS keep the exact lines `YO_VERSION = "dev"`, `YO_SOURCE_REV = "dev"` and `YO_LAUNCHER = ""` in `config.py` (a test enforces it). The packagers rewrite them.
+- NEVER import `lima` or `libvirt` outside `cli.driver_for`, and ship each host only its driver.
+- ALWAYS leave to a remote box's host whatever starts, unlocks, resizes, stops or builds it, and name the command to run there. The type enforces it: `BoxAccess` is no hypervisor.
+- ALWAYS refuse a size flag on a box that is not off before anything changes, naming the way out. A size applies only to a box that starts.
+- ALWAYS set `allow_abbrev=False` on every parser, or a prefix reaches `--yes`.
+- ALWAYS print through `ui`, and pass guest text through `ui.shown()` or `ui.quoted_block()`. That text is attacker-controlled, and `out()` alone lets its newline forge a line.
+- NEVER disable `services.openssh.allowSFTP`. `yo cp` uploads over sftp, which runs no agent login shell.
+- NEVER upload a symlink with `yo cp`. `scp -r` copies the target.
+- ALWAYS unpack a download into a staging directory, judge every member, then merge. Only files and directories land, and an absolute name, `..`, link or special file refuses all. The agent controls the stream.
+- NEVER land `.git`, `.hg`, `.svn`, `.jj`, `.husky`, `.envrc`, `.vscode` or `.idea` from a download, in any case of letters. The host would run them.
+- ALWAYS derive a guest path by mirroring the logical `$PWD` under `$HOME`, never `realpath`, which loses the user's spelling.
+- NEVER target a guest path outside the guest `$HOME`, except `yo cp` under `/tmp`.
+- ALWAYS read, decide and act under one lock where two `yo` processes can meet, and read again after taking it.
+- ALWAYS take the box lock once, at the top of a command that creates, starts, unlocks, stops, rebuilds, grows or destroys, hold it to the command's end, and pass its `HeldBox` down. A second `box_lock()` in the process waits for ever.
 
 ## Distribution and release
 
-- NEVER hand-edit `.version`. The release workflow writes it from the release tag.
-- ALWAYS publish a release from the tip of `main`. The workflow force-moves the tag onto its stamp commit.
-- NEVER let a VM hold a checkout of this repo. `yo bootstrap` builds as root from a published flake ref, and a guest checkout is a tree the agent could edit before root builds it.
-- ALWAYS keep `aka-rider/yolobox` public. Every box fetches its flake ref anonymously.
-- ALWAYS pin every GitHub Action to a full commit SHA with its full tag in a comment. Keep workflow permissions at `contents: read` except in the release job, and set `persist-credentials: false` on every checkout that does not push. The release job holds writable tokens.
-- ALWAYS re-run only a release's failed jobs, and NEVER turn on immutable releases. A full re-run replays against the moved tag, and the job re-uploads and moves the tag.
+- NEVER hand-edit `.version`. The release workflow writes it.
+- ALWAYS release from the tip of `main`, since the workflow moves the tag.
+- NEVER let a VM hold a checkout of this repo. Root would build a tree the agent can edit.
+- ALWAYS keep `aka-rider/yolobox` public. Boxes fetch it anonymously.
+- ALWAYS pin every Action to a full SHA with its tag in a comment (a test enforces it). Keep `contents: read` except in the release job, and `persist-credentials: false` on checkouts that do not push.
+- ALWAYS re-run only a release's failed jobs, and NEVER turn on immutable releases, since the job moves the tag.
 
 ## Building
 
-- ALWAYS `git add` new files before nix evaluates a local clone. Nix ignores untracked files.
-- ALWAYS run `nixos-rebuild` unpiped and read its exit code. A pipe reports a failed bootloader install as success.
-- ALWAYS run shellcheck at its default severity, as `writeShellApplication` does. A finding that passes at `-S warning` fails the box build at bootstrap.
-- NEVER pipe into `grep -q` under `set -o pipefail`. The producer dies of SIGPIPE and a present thing reads as missing.
-- ALWAYS assign a `mktemp` result on a line of its own, and delete only a variable the script set, after checking it is not empty. Inside another command or after `local`, its failure is lost, and the script then deletes from the empty path.
-- ALWAYS run every tool whose words you match or whose sort order you compare under `LC_ALL=C`, on the host and in the guest. `yo` runs its host tools through `proc` and every guest command it builds through `sshx.ssh_run` that way. A script that matches a tool's words exports it at its top level. A translated tool says something else, and nix and every byte comparison sort bytewise. Only an interactive session keeps the operator's locale.
+- ALWAYS `git add` new files before nix evaluates, or nix ignores them.
+- ALWAYS run `nixos-rebuild` unpiped and read its exit code. A pipe hides a failed bootloader install.
+- ALWAYS run shellcheck at default severity, as `writeShellApplication` does at bootstrap.
+- NEVER pipe into `grep -q` under `pipefail`, and ALWAYS assign `mktemp` on its own line (tests enforce both). Delete only a variable the script set and found non-empty.
+- ALWAYS run tools whose words you match or sort order you compare under `LC_ALL=C`, on host and guest. Only an interactive session keeps the locale.
 
 ## Harnesses, herdr and the display
 
-- NEVER let anything but the box own `~/.local/bin/claude`, and NEVER give the launcher `runtimeInputs`. The launcher exports `HERDR_AGENT`, and `runtimeInputs` would shadow every tool a session runs.
-- ALWAYS watch the claude version directory with `PathChanged`, never `PathModified`, and set `StartLimitIntervalSec = 0` on the service it triggers. One download is thousands of writes.
-- NEVER let a vendor installer edit an rc file. Keep `~/.claude/settings.json` a regular file, and keep pi's settings pi's own. An rc line changes `PATH` behind the box's back, and a symlinked settings file sends writes elsewhere or drops them.
-- NEVER drop a retired `L+` link from the config without an `r` rule. A rebuild does not remove what it stops declaring.
-- ALWAYS keep the VM free of a C and Python toolchain. It keeps native npm modules from compiling at install time.
-- ALWAYS keep herdr in `environment.systemPackages` and `HERDR_AGENT=claude` exported before the launcher's `exec`. `herdr machine add` adopts the system binary, and herdr classifies an agent by process name.
-- NEVER add a tmpfiles rule that deletes a file herdr installs. `r` rules run on every switch.
-- NEVER add a tmpfiles rule for `/tmp/.X11-unix`. systemd ships one, and a duplicate logs errors every boot.
+- NEVER let anything but the box own `~/.local/bin/claude`, or give the launcher `runtimeInputs`, which would shadow a session's tools.
+- ALWAYS watch the claude version directory with `PathChanged`, and set `StartLimitIntervalSec = 0` on its service. One download is thousands of writes.
+- NEVER let a vendor installer edit an rc file. Keep `~/.claude/settings.json` a regular file and pi's settings pi's own.
+- NEVER drop a retired `L+` link without an `r` rule, or it stays.
+- ALWAYS keep the VM free of a C and Python toolchain, so no native npm module compiles.
+- ALWAYS keep herdr in `environment.systemPackages` and export `HERDR_AGENT=claude` before the launcher's `exec`. herdr adopts the system binary and classifies by name.
+- NEVER add a tmpfiles rule that deletes a file herdr installs, or one for `/tmp/.X11-unix`, which systemd ships.
 
 ## Disk and gc
 
-- ALWAYS gate deleting a project directory on `git check-ignore`. Deleting a tracked directory dirties the checkout and refuses every later push.
-- NEVER delete a directory because of its name alone. A `target` can hold code. The project's own clean command, or its manifest beside a git-ignored directory, decides.
-- ALWAYS limit gc's cache list to caches a tool refetches by itself, and NEVER prune podman volumes. Model weights and volumes cost data the box may not get back.
+- ALWAYS delete a project directory only when git ignores it and tracks nothing in it.
+- NEVER delete a directory for its name alone. Only its manifest beside it decides.
+- ALWAYS limit gc to caches a tool refetches, and NEVER touch model weights, app data or podman volumes.
 
 ## AWS credentials
 
-- ALWAYS choose an AWS profile per process with `AWS_PROFILE`, never one switchable global profile. botocore fixes its credential source at first use.
-- ALWAYS run one broker per box, and keep its sockets, `yo`'s lock on it and its log in that box's own directory. Tie its lifetime to a host process that lives exactly as long as the box (Lima's hostagent, or the operator's ssh master on Linux). Reach it over a reverse unix socket on `yo`'s own master, never TCP. A broker that outlives its box serves nobody. A broker shared by all boxes is re-pinned to whichever box last ran a session command. A host VPN can blackhole the gateway's TCP while egress works.
-- NEVER guard the reversed socket with a bearer token, and NEVER write a secret to stdout after the handshake or to a log. File permissions are the boundary, and logs are read later by anyone.
-- ALWAYS require a `region`, refuse a response without `SessionToken`, answer every failure with the same generic 500, and bound connections, request size and time. The guest is the untrusted side.
+- ALWAYS choose an AWS profile per process with `AWS_PROFILE`. botocore fixes its source at first use.
+- ALWAYS run one broker per box, with socket, locks and log in the box's directory, tied to a host process that lives as long as the box, and reached over a reverse unix socket on `yo`'s own master, never TCP. A shared broker gets re-pinned, and a host VPN can blackhole TCP.
+- ALWAYS start, stop and read the broker under `yo.lock`. A live broker holds a `flock` on `broker.lock`.
+- NEVER add a bearer token, and NEVER log a secret. File permissions are the boundary.
+- ALWAYS require a `region`, refuse a response without `SessionToken`, answer every failure with a fixed body, never the CLI's or an exception's words, and bound connections, sizes and time. The guest is untrusted.

@@ -3,33 +3,58 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import posixpath
 import shutil
 import stat
 import subprocess
+import tarfile
 import tempfile
-from dataclasses import dataclass
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import (
+    IO,
+    Collection,
+    Dict,
+    Iterator,
+    List,
+    NoReturn,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 from . import paths, proc, sshx, state, ui
-from .config import AGENT_HOME, FACTS
+from .common import FACTS
+from .config import AGENT_HOME
 from .sshx import AGENT
 from .ui import YoError
 
+MAX_DEPTH = 200  # the merge and rmtree recurse
+MAX_HEADER = 1 << 20  # tarfile reads a long-name header whole
+# The guest's GNU tar sends none of these, and tarfile reads their tables unbounded.
+FOREIGN_TYPES = (
+    tarfile.GNUTYPE_SPARSE,
+    tarfile.XHDTYPE,
+    tarfile.XGLTYPE,
+    tarfile.SOLARIS_XHDTYPE,
+)
+CP_GUEST_ROOTS = (AGENT_HOME, "/tmp")
 
-@dataclass(frozen=True)
-class CpPlan:
-    direction: str
-    local_paths: List[str]
-    guest_paths: List[str]
+
+@contextlib.contextmanager
+def naming(doing: str) -> Iterator[None]:
+    """A failed file operation as yo's error: what failed, on which file, and why."""
+    try:
+        yield
+    except OSError as failure:
+        reason = ui.os_error_reason(failure)
+        if failure.filename is not None:
+            reason = f"{ui.shown(str(failure.filename))}: {reason}"
+        raise YoError(f"{doing}: {reason}")
 
 
 def operand_is_guest(operand: str) -> bool:
     return operand.startswith(":")
-
-
-CP_GUEST_ROOTS = (AGENT_HOME, "/tmp")
 
 
 def resolve_guest_operand(operand: str, cwd_mirror: Optional[str]) -> str:
@@ -40,179 +65,147 @@ def resolve_guest_operand(operand: str, cwd_mirror: Optional[str]) -> str:
         return paths.guest_path(spelling, CP_GUEST_ROOTS)
     if cwd_mirror is None:
         raise YoError(
-            'guest path "%s" is relative, and the host cwd is outside $HOME; '
-            'spell it as ":~/..." instead' % operand
+            f'guest path "{operand}" is relative, and the host cwd is outside '
+            '$HOME; spell it as ":~/..." instead'
         )
     if spelling == "":
         return paths.guest_path(cwd_mirror)
     return paths.guest_path(cwd_mirror + "/" + spelling)
 
 
-def resolve_cp_operands(operands: List[str], cwd_mirror: Optional[str]) -> CpPlan:
+def refuse_operands(operands: List[str]) -> None:
+    """Every operand is there, and the guest is on exactly one side."""
     if len(operands) < 2:
         raise YoError("yo cp needs at least one source and a destination")
     if "" in operands:
         raise YoError("yo cp got an empty operand")
-    sources = operands[:-1]
-    dest = operands[-1]
-    if not any(operand_is_guest(operand) for operand in operands):
+    if not any(map(operand_is_guest, operands)):
         raise YoError(
-            'no guest path given (an operand must start with ":"); use plain "cp" for a local copy'
+            'no guest path given (an operand must start with ":"); '
+            'use plain "cp" for a local copy'
         )
-    source_guest_flags = [operand_is_guest(source) for source in sources]
-    dest_is_guest = operand_is_guest(dest)
-    if len(set(source_guest_flags)) > 1:
+    sides = set(map(operand_is_guest, operands[:-1]))
+    if len(sides) > 1:
         raise YoError(
-            "sources are split between the host and the guest; every source must be on one side"
+            "sources are split between the host and the guest; "
+            "every source must be on one side"
         )
-    sources_are_guest = source_guest_flags[0]
-    if sources_are_guest and dest_is_guest:
+    if sides == {operand_is_guest(operands[-1])}:
         raise YoError(
-            'sources and destination are both in the guest; use "%s" and a plain cp there'
-            % state.yo_cmd("enter")
+            "sources and destination are both in the guest; use "
+            f'"{state.yo_cmd("enter")}" and a plain cp there'
         )
-    if sources_are_guest:
-        guest_paths = guest_sources(
-            [resolve_guest_operand(source, cwd_mirror) for source in sources]
-        )
-        return CpPlan(
-            direction="from_guest", local_paths=[dest], guest_paths=guest_paths
-        )
-    guest_paths = [resolve_guest_operand(dest, cwd_mirror)]
-    return CpPlan(
-        direction="to_guest", local_paths=list(sources), guest_paths=guest_paths
-    )
 
 
-def guest_sources(resolved: List[str]) -> List[str]:
-    """The sources of a download, each once, in the order given. Two sources
-    with one name would meet in the staging directory and merge silently, and
-    APFS folds case, so two names that differ only in case would meet too."""
-    sources = list(dict.fromkeys(resolved))
+def refuse_colliding(sources: Sequence[str]) -> None:
     by_name: Dict[str, str] = {}
     for source in sources:
-        name = posixpath.basename(source).casefold()
-        if name in by_name:
+        # Names that differ only in case are one file on APFS.
+        first = by_name.setdefault(posixpath.basename(source).casefold(), source)
+        if first != source:
             raise YoError(
-                'sources "%s" and "%s" would land under one name; copy them one at a time'
-                % (ui.shown(by_name[name]), ui.shown(source))
+                f'sources "{ui.shown(first)}" and "{ui.shown(source)}" would land '
+                "under one name; copy them one at a time"
             )
-        by_name[name] = source
-    return sources
 
 
-def cp_mkdir_target(dest_operand: str, resolved_dest: str, source_count: int) -> str:
-    # A spelling whose last component is empty (":", ":x/"), "." or ".." names
-    # a directory, as it does for cp; so does any destination of two sources.
-    names_a_directory = posixpath.basename(dest_operand[1:]) in ("", ".", "..")
-    if names_a_directory or source_count > 1:
-        return resolved_dest
-    return os.path.dirname(resolved_dest)
-
-
-def local_cp_operand(operand: str) -> str:
-    # Absolute, so a Mac file "a:b.png" is not read as host "a" and a name
-    # starting with "-" is not read as an option. Joined, not normalised: a
-    # lexical ".." collapse would change which file a symlinked path means.
-    return os.path.join(os.getcwd(), operand)
+def named_paths(operand: str) -> List[str]:
+    """The cwd (or "/"), then each path the operand names below it."""
+    path = "/" if os.path.isabs(operand) else os.getcwd()
+    found = [path]
+    for name in operand.split("/"):
+        if name not in ("", "."):
+            path = os.path.join(path, name)
+            found.append(path)
+    return found
 
 
 def walk_failure(failure: OSError) -> None:
-    raise YoError(
-        "cannot read %s: %s" % (ui.shown(failure.filename), ui.os_error_reason(failure))
-    )
-
-
-def lstat_mode(path: str) -> int:
-    try:
-        return os.lstat(path).st_mode
-    except OSError as failure:
-        raise YoError(
-            "cannot read %s: %s" % (ui.shown(path), ui.os_error_reason(failure))
-        )
+    raise failure
 
 
 def refuse_symlinks_in(operand: str) -> None:
-    # scp -r follows symlinks and uploads what they point at, so a link the
-    # agent pushed into a repo (leak -> ~/.ssh/id_ed25519) would copy a file
-    # the user never named into the guest.
-    def refuse(link: str) -> None:
+    # scp -r copies a link's target, so a link the agent pushed into a repo
+    # (leak -> ~/.ssh/id_ed25519) would send a file the user never named.
+    def refuse(link: str) -> NoReturn:
         raise YoError(
-            'refusing to upload symlink "%s": scp would copy its target "%s", not the link'
-            % (ui.shown(link), ui.shown(os.readlink(link)))
+            f'refusing to upload symlink "{ui.shown(link)}": scp would copy its '
+            f'target "{ui.shown(os.readlink(link))}", not the link'
         )
 
-    # Each component the user typed is judged on its own, because lstat judges
-    # only the last one: "link/", "link/.", "link/file" and "link/../x" all
-    # resolve the link. The cwd itself is not judged, only what lies below it.
-    path = "/" if os.path.isabs(operand) else os.getcwd()
-    for name in operand.split("/"):
-        if name in ("", "."):
-            continue
-        path = os.path.join(path, name)
-        if stat.S_ISLNK(lstat_mode(path)):
-            refuse(path)
-    if not stat.S_ISDIR(lstat_mode(path)):
-        return
-    walk = os.walk(path, onerror=walk_failure, followlinks=False)
-    for directory, subdirs, files in walk:
-        for name in subdirs + files:
-            path = os.path.join(directory, name)
-            if os.path.islink(path):
+    # lstat judges only the last component, so each one is judged.
+    named = named_paths(operand)
+    with naming("cannot read a source"):
+        for path in named[1:]:
+            if stat.S_ISLNK(os.lstat(path).st_mode):
                 refuse(path)
+        if not stat.S_ISDIR(os.lstat(named[-1]).st_mode):
+            return
+        for directory, subdirs, files in os.walk(named[-1], onerror=walk_failure):
+            for name in subdirs + files:
+                if os.path.islink(os.path.join(directory, name)):
+                    refuse(os.path.join(directory, name))
 
 
 def cmd_cp(args: argparse.Namespace) -> None:
     sshx.require_agent_account()
     cwd_mirror = paths.mirror(paths.logical_cwd())
-    plan = resolve_cp_operands(args.paths, cwd_mirror)
-    guest_operands = [operand for operand in args.paths if operand_is_guest(operand)]
-    for operand, resolved in zip(guest_operands, plan.guest_paths):
-        ui.err("yo: guest path %s -> %s" % (operand, resolved))
-    local_paths = [local_cp_operand(path) for path in plan.local_paths]
-    if plan.direction == "to_guest":
-        for operand in plan.local_paths:
-            refuse_symlinks_in(operand)
-        target = cp_mkdir_target(
-            args.paths[-1], plan.guest_paths[0], len(plan.local_paths)
-        )
-        sshx.ssh_run(AGENT, ["mkdir", "-p", target], check=True)
-        scp_transfer(local_paths, "%s:%s" % (state.box.vm_host, plan.guest_paths[0]))
+    refuse_operands(args.paths)
+    resolved = {
+        operand: resolve_guest_operand(operand, cwd_mirror)
+        for operand in filter(operand_is_guest, args.paths)
+    }
+    sources, dest = args.paths[:-1], args.paths[-1]
+    guest_sources = list(dict.fromkeys(map(resolved.get, sources)))
+    if dest not in resolved:
+        refuse_colliding(guest_sources)
+    for operand, guest_path in resolved.items():
+        ui.err(f"yo: guest path {operand} -> {guest_path}")
+    if dest in resolved:
+        upload(sources, dest, resolved[dest])
     else:
-        download_from_guest(plan.guest_paths, local_paths[0])
+        download(guest_sources, dest)
 
 
-def scp_transfer(sources: Sequence[str], dest: str) -> None:
-    # -s: sftp, which sshd serves without a login shell. Older scp defaulted to
-    # the legacy protocol, which runs `scp` in the agent's shell.
-    argv = (
-        ["scp", "-r", "-p", "-s"]
-        + sshx.ssh_options(AGENT)
-        + ["--"]
-        + list(sources)
-        + [dest]
-    )
-    proc.run(argv, capture=False, check=True)
+def upload(sources: Sequence[str], dest: str, guest_path: str) -> None:
+    for operand in sources:
+        refuse_symlinks_in(operand)
+    # A destination naming a directory, or any destination of two sources, is a
+    # directory, as for cp.
+    into = posixpath.basename(dest[1:]) in ("", ".", "..") or len(sources) > 1
+    target = guest_path if into else posixpath.dirname(guest_path)
+    sshx.on_box(AGENT, ["mkdir", "-p", target], check=True)
+    # -s: sftp, which sshd serves without a login shell. Joined to the cwd, not
+    # normalised: a lexical ".." would change which file a symlinked path means.
+    argv = ["scp", "-r", "-p", "-s", *sshx.ssh_options(AGENT), "--"]
+    argv += [os.path.join(os.getcwd(), path) for path in sources]
+    proc.show([*argv, f"{state.box.vm_host}:{guest_path}"], check=True)
+
+
+def refuse_symlinks_to(dest: str) -> None:
+    """An absolute destination may pass through links: /tmp is one on a Mac."""
+    if os.path.isabs(dest):
+        return
+    for path in named_paths(dest)[1:]:
+        if os.path.islink(path):
+            raise YoError(
+                f'refusing to write through symlink "{ui.shown(path)}": the copy '
+                f'would land in its target "{ui.shown(os.readlink(path))}"'
+            )
 
 
 def plan_merge(staged: str, target: str, moves: List[Tuple[str, str]]) -> None:
-    # Where the staged tree meets what is already on the Mac: directories merge
-    # (as scp -r would merge them), files replace files, anything else, and any
-    # symlink, is refused. scp itself writes through a symlink it finds at the
-    # destination, and the agent controls what a pulled repo's links say.
+    # scp writes through a symlink it finds at the destination, and the agent
+    # controls what a pulled repo's links say, so a link is refused.
     try:
         existing = os.lstat(target).st_mode
     except FileNotFoundError:
         moves.append((staged, target))
         return
-    except OSError as failure:
-        raise YoError(
-            "cannot read %s: %s" % (ui.shown(target), ui.os_error_reason(failure))
-        )
     if stat.S_ISLNK(existing):
         raise YoError(
-            'refusing to copy over symlink "%s": the copy would overwrite its target "%s", not the link'
-            % (ui.shown(target), ui.shown(os.readlink(target)))
+            f'refusing to copy over symlink "{ui.shown(target)}": the copy would '
+            f'overwrite its target "{ui.shown(os.readlink(target))}", not the link'
         )
     staged_is_dir = stat.S_ISDIR(os.lstat(staged).st_mode)
     if staged_is_dir and stat.S_ISDIR(existing):
@@ -220,68 +213,20 @@ def plan_merge(staged: str, target: str, moves: List[Tuple[str, str]]) -> None:
             plan_merge(os.path.join(staged, name), os.path.join(target, name), moves)
     elif staged_is_dir or stat.S_ISDIR(existing):
         raise YoError(
-            'cannot copy over "%s": it is a directory on one side and not on the other'
-            % ui.shown(target)
+            f'cannot copy over "{ui.shown(target)}": it is a directory on one side '
+            "and not on the other"
         )
     else:
         moves.append((staged, target))
 
 
-def unlock_tree(path: str) -> None:
-    # tar keeps a guest directory's mode (less the umask). This adds u+rwx,
-    # top down so each directory is readable before it is entered, so the tree
-    # can be walked and removed whatever mode it came with (a read-only Go
-    # module cache refuses to lose its children). Group and other bits stay as
-    # tar made them. Symlinks are never followed: chmod would reach the Mac
-    # file they point at. A stack, not recursion: a pulled tree can be deeper
-    # than the interpreter's frame limit.
-    pending = [path]
-    while pending:
-        directory = pending.pop()
-        mode = os.lstat(directory).st_mode
-        os.chmod(directory, stat.S_IMODE(mode) | 0o700)
-        with os.scandir(directory) as entries:
-            pending += [e.path for e in entries if e.is_dir(follow_symlinks=False)]
-
-
-def remove_tree(path: str) -> None:
-    unlock_tree(path)
-    shutil.rmtree(path)
-
-
-def remove_staging(path: str) -> None:
-    # Any failure, not only an OSError: shutil.rmtree recurses, and a tree too
-    # deep for it raises RecursionError, which must not replace the copy's own
-    # error with a traceback.
-    try:
-        remove_tree(path)
-    except Exception as failure:
-        reason = (
-            ui.os_error_reason(failure)
-            if isinstance(failure, OSError)
-            else str(failure)
-        )
-        raise YoError(
-            'cannot remove the staging directory "%s": %s; delete it by hand'
-            % (ui.shown(path), reason)
-        )
-
-
-# Names that make git, jj, an editor or direnv execute what a tree says the
-# next time the operator touches it. A pulled guest tree never lands these: the
-# agent writes them.
-# Compared with casefold(), because APFS folds names with Unicode case folding
-# (.GIT and .vſcode are .git and .vscode).
+# Names that make git, jj, an editor or direnv run what a tree says the next time
+# the operator touches it. Matched with casefold(): APFS folds .GIT and .vſcode.
 LANDING_CONTROL_NAMES = frozenset(
     {".git", ".hg", ".svn", ".jj", ".husky", ".envrc", ".vscode", ".idea"}
 )
-
-
-# Build output and dependency installs a pulled tree never lands: the project's
-# own tooling recreates them, and they dwarf the source. The names the guest's
-# gc knows. One with a manifest is build output only beside that manifest,
-# because the name alone proves nothing: a `target` with no Cargo.toml may
-# hold code.
+# Build output is recreated by the project's tooling and dwarfs the source. A name
+# with a manifest counts only beside it: a `target` with no Cargo.toml may be code.
 BUILD_OUTPUT = tuple(
     dict.fromkeys(FACTS["gc_build_dirs"] + FACTS["gc_removed_outright"])
 )
@@ -289,111 +234,28 @@ BUILD_OUTPUT_MANIFESTS: Dict[str, str] = FACTS["build_output_manifests"]
 BUILD_OUTPUT_NOTE = (
     "build output is never copied to the host; the project's tooling recreates it"
 )
-
 CONTROL_PATH_NOTE = (
     "version-control and editor/direnv control paths are never copied to the "
     "host, because they run code as you"
 )
 
 
-def refuse_unlandable(staging: str, path: str) -> None:
-    # Only plain files and directories land: a symlink, FIFO, device or socket,
-    # or a setuid/setgid file, is the agent's way to reach past the tree.
-    mode = os.lstat(path).st_mode
-    plain = stat.S_ISDIR(mode) or (
-        stat.S_ISREG(mode) and not mode & (stat.S_ISUID | stat.S_ISGID)
-    )
-    if not plain:
-        raise YoError(
-            'refusing to land "%s": the guest sent %s, and only plain files and '
-            "directories land on the host"
-            % (ui.shown(os.path.relpath(path, staging)), staged_kind(mode))
-        )
-
-
-def staged_kind(mode: int) -> str:
-    if stat.S_ISLNK(mode):
-        return "a symlink"
-    if stat.S_ISREG(mode):
-        return "a setuid or setgid file"
-    return "a special file (mode %o)" % stat.S_IFMT(mode)
-
-
-def drop_control_paths(staging: str) -> None:
-    # The one place a staged tree is judged, entry by entry: control paths are
-    # dropped and anything but a plain file or directory is refused. It prunes
-    # the staging tree, not the move list, because a directory with no
-    # counterpart on the Mac moves as one rename and never reaches plan_merge's
-    # per-entry walk. A dropped directory is never entered, so a control path
-    # inside another is not reported on its own. The guest cannot do this
-    # judging: APFS case folding is the Mac's.
-    skipped: List[str] = []
-
-    unlock_tree(staging)
-    for directory, subdirs, files in os.walk(staging, onerror=walk_failure):
-        judged = sorted(
-            name for name in subdirs + files if name.casefold() in LANDING_CONTROL_NAMES
-        )
-        for name in subdirs + files:
-            if name not in judged:
-                refuse_unlandable(staging, os.path.join(directory, name))
-        for name in judged:
-            path = os.path.join(directory, name)
-            skipped.append(os.path.relpath(path, staging))
-            try:
-                if os.path.islink(path) or not os.path.isdir(path):
-                    os.unlink(path)
-                else:
-                    remove_tree(path)
-            except OSError as failure:
-                raise YoError(
-                    'cannot drop "%s" from the download: %s'
-                    % (ui.shown(path), ui.os_error_reason(failure))
-                )
-        subdirs[:] = [d for d in subdirs if d not in judged]
-    for relative in skipped:
-        ui.err('yo: skipped "%s": %s' % (ui.shown(relative), CONTROL_PATH_NOTE))
-
-
-def build_output_find_argv(sources: Sequence[str]) -> List[str]:
-    """`find` printing, NUL-terminated, each directory below `sources` that is
-    build output (BUILD_OUTPUT, beside its manifest where it has one), and
-    never entering one. A source itself is never judged: the operator named it."""
+def guest_build_output(sources: Sequence[str]) -> List[str]:
+    """The tar member names of the build output under `sources`, found on the box so
+    its bytes never cross."""
     tests: List[str] = []
     for name in BUILD_OUTPUT:
         test = ["-name", name]
-        manifest = BUILD_OUTPUT_MANIFESTS.get(name)
-        if manifest is not None:
-            test += ["-exec", "test", "-f", "{}/../%s" % manifest, ";"]
+        if name in BUILD_OUTPUT_MANIFESTS:
+            manifest = BUILD_OUTPUT_MANIFESTS[name]
+            test += ["-exec", "test", "-f", f"{{}}/../{manifest}", ";"]
         tests += (["-o"] if tests else []) + test
-    return [
-        "find",
-        *sources,
-        "-mindepth",
-        "1",
-        "-type",
-        "d",
-        "(",
-        *tests,
-        ")",
-        "-prune",
-        "-print0",
-    ]
-
-
-def guest_build_output(sources: Sequence[str]) -> List[str]:
-    """The tar member names (source name, then the path below it) of the build
-    output under `sources`, found on the box before the download, so its bytes
-    never cross."""
-    listing = sshx.probe(AGENT, build_output_find_argv(sources), binary=True)
+    find = ["find", *sources, "-mindepth", "1", "-type", "d", "(", *tests, ")"]
+    listing = sshx.on_box(AGENT, find + ["-prune", "-print0"], binary=True)
     if listing.returncode != 0:
         raise YoError(
-            "cannot read %s in the guest (find exited %d)%s"
-            % (
-                ", ".join(ui.shown(source) for source in sources),
-                listing.returncode,
-                proc.what_it_said(listing),
-            )
+            f"cannot read {', '.join(ui.shown(source) for source in sources)} in the "
+            f"guest (find exited {listing.returncode}){proc.what_it_said(listing)}"
         )
     found = [os.fsdecode(raw) for raw in listing.stdout.split(b"\0") if raw]
     members = []
@@ -408,10 +270,9 @@ def guest_build_output(sources: Sequence[str]) -> List[str]:
 
 
 def guest_tar_argv(sources: Sequence[str], excluded: Sequence[str]) -> List[str]:
-    # Each excluded member is matched whole, from the start of its name, never
-    # as a pattern. --add-file takes a name that starts with "-"; the guest's
-    # tar is GNU tar.
-    argv = ["tar", "--anchored", "--no-wildcards"]
+    # Excluded names match whole, never as patterns. --hard-dereference keeps a
+    # hard link out of the stream; only a hostile stream carries a link member.
+    argv = ["tar", "--anchored", "--no-wildcards", "--hard-dereference", "--format=gnu"]
     argv += ["--exclude=" + member for member in excluded] + ["-cf", "-"]
     for source in sources:
         parent, name = posixpath.dirname(source), posixpath.basename(source)
@@ -419,153 +280,187 @@ def guest_tar_argv(sources: Sequence[str], excluded: Sequence[str]) -> List[str]
     return argv
 
 
-# The agent writes the stream, so the host's tar lands data, names and mode
-# bits only: never an owner, ACL, extended attribute or file flag it carries.
-# bsdtar (macOS) restores ACLs, xattrs and flags by default; GNU tar spells the
-# refusals differently and has no file flags.
-HOST_TAR_UNPACK_FLAGS = {
-    "bsdtar": [
-        "--no-same-owner",
-        "--no-same-permissions",
-        "--no-acls",
-        "--no-xattrs",
-        "--no-fflags",
-        "--no-mac-metadata",
-    ],
-    "GNU tar": [
-        "--no-same-owner",
-        "--no-same-permissions",
-        "--no-acls",
-        "--no-xattrs",
-        "--no-selinux",
-    ],
-}
+def refuse(name: str, why: str) -> NoReturn:
+    raise YoError(f'refusing the download: "{ui.shown(name)}" {why}')
 
 
-def host_tar_unpack_argv(staging: str) -> List[str]:
-    said = proc.run(["tar", "--version"], check=True).stdout
-    for flavour, flags in HOST_TAR_UNPACK_FLAGS.items():
-        if flavour in said:
-            return ["tar", "-x"] + flags + ["-C", staging]
-    raise YoError(
-        "the host's tar is neither bsdtar nor GNU tar, so yo cannot tell it to "
-        "drop owners, ACLs and xattrs from a download; it says: %s"
-        % ui.shown(said.strip())
-    )
+class StrictTarInfo(tarfile.TarInfo):
+    """tarfile takes a damaged or cut stream for its end; this one refuses it."""
 
+    def _proc_member(self, tar):
+        # Where every Python reads what follows a header. frombuf, the public hook, is
+        # one that newer Pythons no longer call.
+        if self.type in FOREIGN_TYPES:
+            raise tarfile.ReadError("a header the guest's tar does not write")
+        if self.type not in tarfile.REGULAR_TYPES and self.size > MAX_HEADER:
+            raise tarfile.ReadError("oversized header")
+        return super()._proc_member(tar)
 
-def fetch_guest_sources(sources: Sequence[str], staging: str) -> None:
-    # The guest tars the sources into ssh's stdout and the host's tar unpacks
-    # that stream into staging, which it never leaves: tar refuses a ".."
-    # member and does not write through a symlink. Each stderr goes to a file,
-    # because a pipe would need a reader for the process not to block on it.
-    excluded = guest_build_output(sources)
-    with tempfile.TemporaryFile() as guest_said, tempfile.TemporaryFile() as tar_said:
-        unpack = host_tar_unpack_argv(staging)
-        ssh = proc.spawn(
-            sshx.guest_argv(AGENT, guest_tar_argv(sources, excluded), stdin=False),
-            stdout=subprocess.PIPE,
-            stderr=guest_said,
-        )
+    @classmethod
+    def fromtarfile(cls, tar):
         try:
-            tar = proc.spawn(unpack, stdin=ssh.stdout, stderr=tar_said)
+            return super().fromtarfile(tar)
+        except tarfile.EOFHeaderError:  # the end of the archive, not damage
+            raise
+        except tarfile.HeaderError as failure:
+            raise tarfile.ReadError(f"damaged or cut stream: {failure}")
+
+
+def control_prefix(parts: List[str]) -> Optional[str]:
+    """The path through the first part that is a landing control name, else None."""
+    for depth, part in enumerate(parts, 1):
+        if part.casefold() in LANDING_CONTROL_NAMES:
+            return "/".join(parts[:depth])
+    return None
+
+
+def write_file(path: str, member: tarfile.TarInfo, source: IO[bytes]) -> None:
+    # O_EXCL: a second member of one name is refused, never written over.
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags, member.mode & 0o777)
+    except FileExistsError:
+        refuse(
+            member.name,
+            "arrives twice (names that differ only in case are one file on this disk)",
+        )
+    with os.fdopen(fd, "wb") as handle:
+        shutil.copyfileobj(source, handle)
+        handle.flush()
+        os.utime(handle.fileno(), (member.mtime, member.mtime))
+
+
+def unpack(stream: IO[bytes], roots: Collection[str], staging: str) -> List[str]:
+    """Write the stream's plain files and directories below `staging`, judging each
+    member first. Returns the control paths it skipped. No link is created, so no
+    path in staging leads outside it."""
+    skipped: Dict[str, None] = {}
+    with tarfile.open(
+        fileobj=stream,
+        mode="r|",
+        tarinfo=StrictTarInfo,
+        encoding="utf-8",
+        errors="surrogateescape",
+    ) as tar:
+        for member in tar:
+            # Python 3.9 leaves its last slash on a long directory name.
+            parts = member.name.rstrip("/").split("/")
+            if {"", ".", ".."} & set(parts) or parts[0] not in roots:
+                refuse(member.name, "is not below a source you named")
+            if len(parts) > MAX_DEPTH:
+                refuse(member.name, "is nested too deep")
+            control = control_prefix(parts)
+            if control is not None:
+                skipped[control] = None
+                continue
+            path = os.path.join(staging, *parts)
+            if member.isdir():
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                try:
+                    os.mkdir(path, (member.mode & 0o777) | 0o700)
+                except FileExistsError:
+                    if not stat.S_ISDIR(os.lstat(path).st_mode):
+                        refuse(
+                            member.name,
+                            "clashes with an earlier member of another kind",
+                        )
+            elif not member.isreg():
+                kind = "a symlink" if member.issym() else "a link or special file"
+                refuse(
+                    member.name,
+                    f"is {kind}, and only plain files and directories land on the host",
+                )
+            else:
+                write_file(path, member, tar.extractfile(member))
+    # Read to its end, or the guest's tar would fail on a closed pipe. Only padding is
+    # left: more is a guest that never stops.
+    if len(stream.read(MAX_HEADER)) == MAX_HEADER:
+        raise tarfile.ReadError("data after the end of the archive")
+    return list(skipped)
+
+
+def receive(sources: Sequence[str], staging: str) -> None:
+    """Unpack the guest's tar of `sources` into `staging`, then report the skips."""
+    excluded = guest_build_output(sources)
+    roots = [posixpath.basename(source) for source in sources]
+    command = sshx.c_command(guest_tar_argv(sources, excluded))
+    argv = sshx.ssh_argv(AGENT, ["-n"], [command])
+    with tempfile.TemporaryFile() as guest_said:
+        ssh = proc.spawn(argv, stdout=subprocess.PIPE, stderr=guest_said)
+        failure = ""
+        try:
+            skipped = unpack(ssh.stdout, roots, staging)
+        except (tarfile.TarError, ValueError, OverflowError, RecursionError) as error:
+            failure = f"cannot unpack the download: {ui.shown(str(error))}"
         except BaseException:
             ssh.kill()
-            ssh.wait()
             raise
         finally:
-            ssh.stdout.close()  # tar holds the reading end now
-        tar.wait()
-        ssh.wait()
+            ssh.stdout.close()
+            ssh.wait()
         guest_said.seek(0)
-        tar_said.seek(0)
         said = guest_said.read().decode("utf-8", "replace")
-        unpack_said = tar_said.read().decode("utf-8", "replace")
+    # Either can be the other's cause, so both are said.
     if ssh.returncode != 0:
         raise YoError(
-            "cannot read %s in the guest (tar exited %d)%s"
+            "%scannot read %s in the guest (tar exited %d)%s"
             % (
+                failure and failure + "\n",
                 ", ".join(ui.shown(source) for source in sources),
                 ssh.returncode,
                 proc.said_suffix(ui.quoted_block(said)),
             )
         )
-    if tar.returncode != 0:
-        raise YoError(
-            "cannot unpack the download (tar exited %d)%s"
-            % (tar.returncode, proc.said_suffix(ui.shown(unpack_said.strip())))
-        )
+    if failure:
+        raise YoError(failure)
+    for path in skipped:
+        ui.err(f'yo: skipped "{ui.shown(path)}": {CONTROL_PATH_NOTE}')
     for member in excluded:
-        ui.err('yo: skipped "%s": %s' % (ui.shown(member), BUILD_OUTPUT_NOTE))
+        ui.err(f'yo: skipped "{ui.shown(member)}": {BUILD_OUTPUT_NOTE}')
 
 
-def land_staged(moves: Sequence[Tuple[str, str]]) -> None:
-    for landed, (staged, target) in enumerate(moves):
-        try:
-            os.replace(staged, target)
-        except OSError as failure:
-            raise YoError(
-                "cannot place %s -> %s: %s (%d of %d entries already landed)"
-                % (
-                    ui.shown(staged),
-                    ui.shown(target),
-                    ui.os_error_reason(failure),
-                    landed,
-                    len(moves),
-                )
-            )
-
-
-def download_from_guest(sources: Sequence[str], dest: str) -> None:
-    # The one place an OSError from the staging and landing (a chmod, utime or
-    # listdir on the Mac) becomes a message instead of a traceback. The staging
-    # directory is already gone by the time it gets here.
-    try:
-        stage_and_land(sources, dest)
-    except OSError as failure:
-        reason = ui.os_error_reason(failure)
-        if failure.filename is not None:
-            reason = "%s: %s" % (ui.shown(str(failure.filename)), reason)
-        raise YoError("the copy failed: %s" % reason)
-
-
-def stage_and_land(sources: Sequence[str], dest: str) -> None:
-    # Unpack into a staging directory beside the destination instead of onto
-    # it: landing is then judged entry by entry (plan_merge), so a link the
-    # agent committed into a repo (notes -> ../../.zshrc) cannot be written
-    # through on the next pull. Same filesystem, so landing each entry is a
-    # rename.
+def download(sources: Sequence[str], dest: str) -> None:
+    refuse_symlinks_to(dest)
+    dest = os.path.join(os.getcwd(), dest)
+    # Staged beside the destination, so each entry lands by a rename after
+    # plan_merge has judged it.
     dest_is_dir = os.path.isdir(dest)
     if dest.endswith("/") and not dest_is_dir:
-        raise YoError('destination "%s" is not a directory' % ui.shown(dest))
+        raise YoError(f'destination "{ui.shown(dest)}" is not a directory')
     if not dest_is_dir and len(sources) > 1:
         raise YoError(
-            '"%s" is not an existing directory, which %d sources need'
-            % (ui.shown(dest), len(sources))
+            f'"{ui.shown(dest)}" is not an existing directory, which {len(sources)} '
+            "sources need"
         )
     new_name = dest.rstrip("/") or "/"
-    staging_parent = dest if dest_is_dir else os.path.dirname(new_name)
+    parent = dest if dest_is_dir else os.path.dirname(new_name)
+    with naming(f"cannot stage a copy in {ui.shown(parent)}"):
+        staging = tempfile.mkdtemp(prefix=".yo-cp-", dir=parent)
     try:
-        staging = tempfile.mkdtemp(prefix=".yo-cp-", dir=staging_parent)
-    except OSError as failure:
-        raise YoError(
-            "cannot stage a copy in %s: %s"
-            % (ui.shown(staging_parent), ui.os_error_reason(failure))
-        )
-    try:
-        fetch_guest_sources(sources, staging)
-        drop_control_paths(staging)
-        moves: List[Tuple[str, str]] = []
-        for name in sorted(os.listdir(staging)):
-            target = os.path.join(dest, name) if dest_is_dir else new_name
-            plan_merge(os.path.join(staging, name), target, moves)
-        land_staged(moves)
+        with naming("the copy failed"):
+            receive(sources, staging)
+            moves: List[Tuple[str, str]] = []
+            for name in sorted(os.listdir(staging)):
+                target = os.path.join(dest, name) if dest_is_dir else new_name
+                plan_merge(os.path.join(staging, name), target, moves)
+        for landed, (staged, target) in enumerate(moves):
+            counted = f"{landed} of {len(moves)} entries already landed"
+            with naming(f"cannot place {ui.shown(target)} ({counted})"):
+                os.replace(staged, target)
     except BaseException:
-        # The copy's own failure is the one to show; a cleanup failure joins it
-        # on stderr instead of replacing it.
+        # The copy's own failure is shown; a cleanup failure joins it on stderr.
         try:
             remove_staging(staging)
         except YoError as cleanup:
-            ui.err("yo: %s" % cleanup.message)
+            ui.err(f"yo: {cleanup.message}")
         raise
     remove_staging(staging)
+
+
+def remove_staging(path: str) -> None:
+    # Every staged directory is u+rwx (unpack's mkdir), so rmtree can empty it.
+    with naming(
+        f'cannot remove the staging directory "{ui.shown(path)}"; delete it by hand'
+    ):
+        shutil.rmtree(path)

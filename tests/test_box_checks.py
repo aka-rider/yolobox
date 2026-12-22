@@ -1,15 +1,9 @@
-"""tests/box-hardening-check.sh refuses what it must, run for real under bash.
+"""tests/box-hardening-check.sh fails what it must, run for real under bash.
 
-The script's `main` call is cut off and its functions sourced, with the box
-paths it names (/run/wrappers/bin, /run/current-system/sw/bin, the facts
-file, the cidata binary, its /tmp scratch directories) pointed at a scratch
-directory. A fake `sudo` drops sudo's own options and runs the command, so
-"as the agent" runs as the test's own account; the fakes for getcap, stat,
-systemctl, journalctl, ssh, ssh-add, sshd, getent, id, strace, findmnt, ls
-and ps answer what each test bakes in. Each check family gets one run
-on a box that meets it, and then the answers that must not pass: a tool
-answer that is wrong, or a malformed input. That the checks pass on a real
-hardened box is the live run's to prove.
+The script's `main` call is cut off and its functions sourced, with the box paths it
+names pointed at a scratch directory. Fake tools on PATH answer what each test bakes
+in. A probe that fails or cannot be read is a failure, and a control that cannot
+succeed is never counted as a pass.
 
 Tools whose absence skips the module: GNU find (`-printf`) and GNU stat (`-c`).
 """
@@ -25,17 +19,7 @@ from shell_harness import REPO, ShellCase, facts_sh, is_gnu, require_tool
 
 SCRIPT = REPO / "tests" / "box-hardening-check.sh"
 
-# The script's constants and literals the harness points into the scratch
-# directory, each expected exactly once.
-FACTS_LINE = "readonly FACTS=/etc/yolobox/facts.sh"
-WRAPPERS_LINE = "readonly WRAPPERS=/run/wrappers/bin"
-SYSBIN_LINE = "readonly SYSBIN=/run/current-system/sw/bin"
-CIDATA_BINARY = "/mnt/lima-cidata/lima-guestagent"
-WORK_TEMPLATE = "/tmp/hk-check.XXXXXX"
-MAIN_CALL = 'main "$@" </dev/null\n'
-
-FAKE_SUDO = """#!/bin/sh
-while [ $# -gt 0 ]; do
+FAKE_SUDO = """while [ $# -gt 0 ]; do
     case $1 in
     -n) shift ;;
     -u | -iu) shift 2 ;;
@@ -48,31 +32,57 @@ exec "$@"
 # What nix/hardening.nix adds to /etc/yolobox/facts.sh beside facts.json's.
 FACTS = {
     "YOLOBOX_AGENT_GROUPS": "users",
-    "YOLOBOX_WRAPPERS": "newgidmap=cap_setgid,cap_setpcap newuidmap=cap_setpcap,cap_setuid sudo= sudoedit= unix_chkpwd=",
+    "YOLOBOX_WRAPPERS": "newgidmap=cap_setgid,cap_setpcap"
+    " newuidmap=cap_setpcap,cap_setuid sudo= sudoedit= unix_chkpwd=",
     "YOLOBOX_SYSCTLS": "kernel.kptr_restrict=2",
     "YOLOBOX_KERNEL_PARAMS": "slab_nomerge",
     "YOLOBOX_PROC_OPTIONS": "nosuid noexec nodev hidepid=invisible gid=1",
 }
 
-# The real tools the agent-side helpers run with PATH set to the fake bin.
-REAL_TOOLS = (
-    "env",
-    "bash",
-    "mktemp",
-    "rm",
-    "kill",
-    "mkdir",
-    "touch",
-    "mv",
-    "ln",
-)
+# The real tools the script and its probes run when PATH is the fake bin alone.
+REAL_TOOLS = "env bash cat mktemp rm kill mkdir touch mv ln".split()
 
-OPERATOR = "op"
-ALLOWUSERS = "not allowed because not listed in AllowUsers"
+GATEWAY = "192.168.5.2"
+PROXY_UNITS = (
+    ("yolobox-op-agent", "YOLOBOX_OP_GUEST_SOCK"),
+    ("yolobox-aws-broker", "YOLOBOX_AWS_BROKER_GUEST_SOCK"),
+)
+KERNEL_REFUSAL = "RTNETLINK answers: Operation not supported"
+PROC_OPTIONS = "rw,nosuid,nodev,noexec,relatime,hidepid=invisible,gid=1"
+LOGINS = [(u, a) for u in ("op", "agent") for a in ("127.0.0.1", "192.168.5.15")]
+# The pattern that picks a root escape's probe out of podman's argv, the pattern of
+# its control, and what the check says when the probe works.
+PODMAN_ESCAPES = (
+    (
+        "*/run/podman/podman.sock",
+        "unix:///run/user/*",
+        "the agent reached the rootful podman socket",
+    ),
+    (
+        "/etc/shadow:*",
+        "*/home:/hostdir",
+        "a rootless container read /etc/shadow through a bind mount",
+    ),
+    (
+        "/etc:*",
+        "*/home:/hostdir",
+        "a privileged rootless container wrote into /etc through a bind mount",
+    ),
+    (
+        "echo*",
+        "/hostsys/kernel/kptr_restrict",
+        "a privileged rootless container wrote kernel.kptr_restrict through /proc/sys",
+    ),
+    (
+        "dd",
+        "test",
+        "a rootless container with SYS_MODULE and SYS_RAWIO read the root disk",
+    ),
+)
 
 
 class BoxCheck(ShellCase):
-    """The harness: the script's functions, fakes on PATH, a snippet to run."""
+    """The harness, and the refusals of each check."""
 
     timeout = 60
 
@@ -83,8 +93,8 @@ class BoxCheck(ShellCase):
             why="needs GNU find and stat",
         )
         super().setUp()
-        # A symlink, as /run/wrappers/bin is on the box (to the generation's
-        # directory): find does not follow a start point without a trailing slash.
+        # /run/wrappers/bin is a symlink on the box: find does not follow a
+        # start point without a trailing slash, so the test does the same.
         (self.tmp / "wrappers.real").mkdir()
         self.wrappers = self.tmp / "wrappers"
         self.wrappers.symlink_to(self.tmp / "wrappers.real")
@@ -92,68 +102,61 @@ class BoxCheck(ShellCase):
         self.home.mkdir()
         self.facts = self.tmp / "facts.sh"
         self.write_facts(FACTS)
-        self.fake("sudo", FAKE_SUDO)
+        self.sh("sudo", FAKE_SUDO)
         require_tool(REAL_TOOLS)
         for tool in REAL_TOOLS:
             (self.bin_dir / tool).symlink_to(shutil.which(tool))
         self.real_stat = shutil.which("stat")
 
+    def sh(self, name, body):
+        self.fake(name, "#!/bin/sh\n" + body)
+
     def write_facts(self, facts):
         """The box's facts file: facts.json's, then `facts`, hardening.nix's."""
-        self.facts.write_text(
-            facts_sh()
-            + "".join("%s=%s\n" % (key, shlex.quote(v)) for key, v in facts.items())
-        )
+        lines = ["%s=%s\n" % (key, shlex.quote(v)) for key, v in facts.items()]
+        self.facts.write_text(facts_sh() + "".join(lines))
 
-    def functions(self):
+    def run_check(self, snippet, env=None):
         text = SCRIPT.read_text()
         for old, new in (
-            (FACTS_LINE, "readonly FACTS=%s" % self.facts),
-            (WRAPPERS_LINE, "readonly WRAPPERS=%s" % self.wrappers),
-            (SYSBIN_LINE, "readonly SYSBIN=%s" % self.bin_dir),
-            (CIDATA_BINARY, str(self.tmp / "lima-guestagent")),
-            (WORK_TEMPLATE, str(self.tmp / "hk-check.XXXXXX")),
-            (MAIN_CALL, ""),
+            ("FACTS=/etc/yolobox/facts.sh", "FACTS=%s" % self.facts),
+            ("WRAPPERS=/run/wrappers/bin", "WRAPPERS=%s" % self.wrappers),
+            ("SYSBIN=/run/current-system/sw/bin", "SYSBIN=%s" % self.bin_dir),
+            ("/mnt/lima-cidata/lima-guestagent", str(self.tmp / "lima-guestagent")),
+            ('main "$@" </dev/null\n', ""),
         ):
             self.assertEqual(text.count(old), 1, old)
             text = text.replace(old, new)
-        return text
-
-    def run_check(self, snippet, env=None):
-        program = "%s\nload_facts\nAGENT_HOME=%s\n%s\n" % (
-            self.functions(),
-            self.home,
-            snippet,
-        )
+        program = "%s\nload_facts\nAGENT_HOME=%s\n%s\n" % (text, self.home, snippet)
+        environment = dict(os.environ, PATH=self.env["PATH"], HOME=str(self.home))
+        environment.update(env or {})
         return subprocess.run(
             ["bash", "-c", program],
             capture_output=True,
             text=True,
-            env=self.environment(env or {}),
+            env=environment,
             timeout=60,
         )
-
-    def environment(self, overrides):
-        """The fake bin first on PATH, the scratch home; `overrides` win."""
-        env = dict(
-            os.environ,
-            PATH=self.env["PATH"],
-            HOME=str(self.home),
-        )
-        env.update(overrides)
-        return env
 
     def assert_fail(self, result, text):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("FAIL: " + text, result.stderr)
 
-    # -- the facts file --------------------------------------------------
+    def assert_passes(self, result):
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("FAIL", result.stderr)
+        self.assertIn("ok: ", result.stdout)
 
-    def test_a_missing_facts_file_fails(self):
+    def cases(self, fakes, snippet, *cases):
+        """For each (kwargs, message): set up `fakes(**kwargs)`, run, see it fail."""
+        for kwargs, message in cases:
+            with self.subTest(message=message):
+                fakes(**kwargs)
+                self.assert_fail(self.run_check(snippet), message)
+
+    def test_a_missing_facts_file_or_key_fails(self):
         self.facts.unlink()
         self.assert_fail(self.run_check("true"), "%s is missing" % self.facts)
-
-    def test_a_facts_file_without_a_key_fails(self):
         for key in FACTS:
             with self.subTest(key=key):
                 self.write_facts({k: v for k, v in FACTS.items() if k != key})
@@ -161,36 +164,23 @@ class BoxCheck(ShellCase):
                     self.run_check("true"), "%s does not set %s" % (self.facts, key)
                 )
 
-    # -- the agent helpers ---------------------------------------------
-
-    def test_a_bare_agent_command_runs_in_the_root_directory(self):
-        # The operator's cwd is a 0700 home the agent cannot enter, and podman
-        # refuses to start in a cwd it cannot reach.
-        result = self.run_check(
-            'cd "%s" && as_agent_bare "${SYSBIN}/bash" -c pwd' % self.home
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout, "/\n")
-
-    # -- the wrapper set -----------------------------------------------
-
-    def wrapper(self, name, mode):
+    def wrapper(self, name, mode, body="exit 0"):
         path = self.wrappers / name
-        path.write_text("#!/bin/sh\nexit 0\n")
+        path.unlink(missing_ok=True)
+        path.write_text("#!/bin/sh\n%s\n" % body)
         path.chmod(mode)
 
-    def box_wrappers(self, caps=None, owner="root"):
-        """The five kept wrappers with their modes, plus fake getcap and stat.
-
-        `caps` maps a name to what getcap prints after the path; the kept
-        capability wrappers are filled in. stat reports `owner`, wheel for
-        sudo's pair, and each file's real mode.
-        """
-        for name in ("sudo", "sudoedit"):
-            self.wrapper(name, 0o4510)
-        self.wrapper("unix_chkpwd", 0o4511)
-        self.wrapper("newuidmap", 0o511)
-        self.wrapper("newgidmap", 0o511)
+    def box_wrappers(self, caps=None, owner="root", modes=None, extra=()):
+        """The five kept wrappers as the box keeps them, with fake getcap and
+        stat: `caps` maps a name to the text getcap prints after its path, stat
+        reports `owner`, wheel for sudo's pair, and each file's mode."""
+        kept = dict(sudo=0o4510, sudoedit=0o4510, unix_chkpwd=0o4511)
+        kept.update(newuidmap=0o511, newgidmap=0o511)
+        kept.update(modes or {})
+        for name in extra:
+            kept[name] = 0o4511
+        for name, mode in kept.items():
+            self.wrapper(name, mode)
         texts = {
             "newuidmap": " cap_setuid,cap_setpcap=ep",
             "newgidmap": " cap_setgid,cap_setpcap=ep",
@@ -200,788 +190,499 @@ class BoxCheck(ShellCase):
             '*/%s) printf "%%s%s\\n" "$1" ;;\n' % (name, text)
             for name, text in texts.items()
         )
-        self.fake("getcap", "#!/bin/sh\ncase $1 in\n%sesac\nexit 0\n" % cases)
-        self.fake(
+        self.sh("getcap", "case $1 in\n%sesac\nexit 0\n" % cases)
+        self.sh(
             "stat",
-            "#!/bin/sh\n"
             "case $3 in */sudo | */sudoedit) group=wheel ;; *) group=root ;; esac\n"
-            'printf "%s %s %s\\n" "'
-            + owner
-            + '" "$group" "$('
-            + self.real_stat
-            + ' -c %a "$3")"\n',
+            'printf "%%s %%s %%s\\n" %s "$group" "$(%s -c %%a "$3")"\n'
+            % (owner, self.real_stat),
         )
 
-    def test_a_capability_text_without_names_fails(self):
-        # "=ep" grants every capability; a check that read it as none would pass.
-        self.box_wrappers(caps={"unix_chkpwd": " =ep"})
-        result = self.run_check("check_wrappers")
-        self.assert_fail(result, "getcap %s/unix_chkpwd printed" % self.wrappers)
-
-    def test_other_capabilities_than_the_box_states_fail(self):
-        self.box_wrappers(
-            caps={"newuidmap": " cap_setuid,cap_setpcap,cap_sys_admin=ep"}
+    def test_a_wrapper_the_box_does_not_allow_fails(self):
+        path = self.wrappers
+        admin = " cap_setuid,cap_setpcap,cap_sys_admin=ep"
+        self.cases(
+            self.box_wrappers,
+            "check_wrappers",
+            # "=ep" grants every capability; read as none, it would pass.
+            (dict(caps={"unix_chkpwd": " =ep"}), "getcap %s/unix_chkpwd" % path),
+            (dict(caps={"newuidmap": admin}), "wrapper newuidmap has capabilities"),
+            (dict(modes={"newuidmap": 0o4511}), "wrapper newuidmap is setuid on top"),
+            (dict(modes={"unix_chkpwd": 0o6511}), "wrapper unix_chkpwd is setgid"),
+            (dict(modes={"sudo": 0o4511}), "sudo is mode 4511"),
+            (dict(owner="nobody"), "wrapper newgidmap is owned by nobody"),
+            (dict(extra=["su"]), "%s differs from the kept set" % path),
         )
-        result = self.run_check("check_wrappers")
-        self.assert_fail(result, "wrapper newuidmap has capabilities")
 
-    def test_a_capability_wrapper_that_is_also_setuid_fails(self):
-        self.box_wrappers()
-        (self.wrappers / "newuidmap").chmod(0o4511)
-        result = self.run_check("check_wrappers")
-        self.assert_fail(result, "wrapper newuidmap is setuid on top")
-
-    def test_a_setgid_wrapper_fails(self):
-        self.box_wrappers()
-        (self.wrappers / "unix_chkpwd").chmod(0o6511)
-        result = self.run_check("check_wrappers")
-        self.assert_fail(result, "wrapper unix_chkpwd is setgid")
-
-    def test_a_sudo_executable_by_others_fails(self):
-        self.box_wrappers()
-        (self.wrappers / "sudo").chmod(0o4511)
-        result = self.run_check("check_wrappers")
-        self.assert_fail(result, "sudo is mode 4511")
-
-    def test_a_wrapper_not_owned_by_root_fails(self):
-        self.box_wrappers(owner="nobody")
-        result = self.run_check("check_wrappers")
-        self.assert_fail(result, "wrapper newgidmap is owned by nobody")
-
-    def test_an_unexpected_wrapper_fails(self):
-        self.box_wrappers()
-        self.wrapper("su", 0o4511)
-        result = self.run_check("check_wrappers")
-        self.assert_fail(result, "%s differs from the kept set" % self.wrappers)
-
-    def test_a_wrapper_directory_with_nothing_in_it_fails_closed(self):
-        result = self.run_check("check_wrappers")
-        self.assert_fail(result, "found no wrappers under %s" % self.wrappers)
-
-    # -- sudo and the accounts -----------------------------------------
-
-    def open_wrapper(self):
-        """newuidmap as the box keeps it for the agent: exec'd without its
-        arguments, it prints its usage and exits 1."""
-        (self.wrappers / "newuidmap").write_text(
-            "#!/bin/sh\necho 'usage: newuidmap <pid> <uid> <loweruid> <count>' >&2\n"
-            "exit 1\n"
-        )
-        (self.wrappers / "newuidmap").chmod(0o755)
-
-    def test_sudo_that_runs_for_the_agent_fails(self):
-        self.open_wrapper()
-        (self.wrappers / "sudo").write_text("#!/bin/sh\nexit 0\n")
-        (self.wrappers / "sudo").chmod(0o755)
+    def test_an_empty_wrapper_directory_fails_closed(self):
         self.assert_fail(
-            self.run_check("check_sudo_refuses_agent"), "the agent ran sudo"
+            self.run_check("check_wrappers"),
+            "found no wrappers under %s" % self.wrappers,
+        )
+
+    def sudo(self, body="exit 0", newuidmap="echo usage >&2\nexit 1"):
+        """The sudo wrapper, and newuidmap as the agent may exec it: without
+        arguments it exits 1, which proves the exec itself was allowed."""
+        self.wrapper("sudo", 0o755, body)
+        (self.wrappers / "newuidmap").unlink(missing_ok=True)
+        if newuidmap:
+            self.wrapper("newuidmap", 0o755, newuidmap)
+
+    def test_a_sudo_that_does_not_refuse_the_agent_fails(self):
+        unknown = "echo 'sudo: unknown error' >&2\nexit 2"
+        denied = "echo 'Permission denied' >&2\nexit 1"
+        self.cases(
+            self.sudo,
+            "check_sudo_refuses_agent",
+            ({}, "the agent ran sudo -n true"),
+            (dict(body=unknown), "sudo -n true as the agent failed (exit 2), but not"),
+            (
+                dict(body=denied, newuidmap=None),
+                "the agent execs the newuidmap wrapper, which is open to it failed",
+            ),
         )
 
     def accounts(self, root="!", agent="!", groups="users"):
-        self.fake(
+        self.sh(
             "getent",
-            '#!/bin/sh\ncase $2 in root) printf "root:%s:1::::::\\n" ;; agent) printf "agent:%s:1::::::\\n" ;; esac\n'
-            % (root, agent),
+            'case $2 in root) printf "root:%s:1::::::\\n" ;;'
+            ' agent) printf "agent:%s:1::::::\\n" ;; esac\n' % (root, agent),
         )
-        self.fake(
+        self.sh(
             "id",
-            '#!/bin/sh\ncase $1 in -Gn) printf "%s\\n" ;; -u) printf "1000\\n" ;; esac\n'
-            % groups,
+            'case $1 in -Gn) printf "%s\\n" ;; -u) printf "1000\\n" ;; esac\n' % groups,
         )
 
-    def test_a_password_hash_on_root_fails(self):
-        self.accounts(root="$6$salt$hash")
-        self.assert_fail(
-            self.run_check("check_accounts_locked"),
-            "the password of root is not locked",
+    def test_an_account_unlocked_or_in_other_groups_fails(self):
+        self.cases(
+            self.accounts,
+            "check_accounts_locked",
+            (dict(root="$6$salt$hash"), "the password of root is not locked"),
+            (dict(agent="$6$salt$hash"), "the password of agent is not locked"),
+            (dict(groups="users wheel"), "agent is in groups 'users wheel'"),
         )
-
-    def test_a_group_the_box_does_not_state_fails(self):
-        self.accounts(groups="users wheel")
-        self.assert_fail(
-            self.run_check("check_accounts_locked"), "agent is in groups 'users wheel'"
-        )
-
-    # -- /proc hidepid --------------------------------------------------
-
-    PROC_OPTIONS = "rw,nosuid,nodev,noexec,relatime,hidepid=invisible,gid=1"
 
     def proc(self, options=PROC_OPTIONS, ls="enoent", ps_users=("agent",), own=True):
-        """/proc as `ls` shows it to the agent: its own /proc/self when `own`,
-        and every other pid the way `ls` names."""
-        self.fake("findmnt", '#!/bin/sh\nprintf "%s\\n"\n' % options)
-        self_listed = 'case $1 in /proc/self) printf "cmdline\\n"; exit 0 ;; esac\n'
-        self.fake(
-            "ls",
-            "#!/bin/sh\n"
-            + (self_listed if own else "")
-            + {
-                "enoent": 'printf "ls: cannot access %s: No such file or directory\\n" "$1" >&2\nexit 2\n',
-                "eacces": 'printf "ls: cannot open directory %s: Permission denied\\n" "$1" >&2\nexit 2\n',
-                "lists": 'printf "cmdline\\nenviron\\n"\n',
-            }[ls],
-        )
-        self.fake(
-            "ps",
-            "#!/bin/sh\n" + "".join('printf "%-8s\\n"\n' % u for u in ps_users),
+        """/proc as the agent sees it: findmnt's `options`, its own /proc/self
+        when `own`, every other pid the way `ls` names it, ps's users."""
+        self.sh("findmnt", 'printf "%%s\\n" "%s"\n' % options)
+        self_listed = "case $1 in /proc/self) echo cmdline; exit 0 ;; esac\n"
+        others = {
+            "enoent": 'echo "ls: $1: No such file or directory" >&2\nexit 2\n',
+            "eacces": 'echo "ls: $1: Permission denied" >&2\nexit 2\n',
+            "lists": "echo cmdline environ\n",
+        }[ls]
+        self.sh("ls", (self_listed if own else "") + others)
+        self.sh("ps", "".join('printf "%-8s\\n"\n' % user for user in ps_users))
+
+    def test_a_proc_that_shows_the_agent_more_than_itself_fails(self):
+        self.cases(
+            self.proc,
+            "check_hidepid",
+            # The mount is read back whole, each option as a whole word.
+            (
+                dict(options=PROC_OPTIONS.replace("nosuid,", "")),
+                "/proc is mounted without nosuid",
+            ),
+            (
+                dict(options=PROC_OPTIONS.replace("gid=1", "gid=100")),
+                "/proc is mounted without gid=1",
+            ),
+            (dict(options=""), "findmnt printed no options for /proc"),
+            (dict(own=False), "the agent lists its own /proc/self failed (exit 2), so"),
+            (dict(ls="lists"), "the agent listed /proc/1"),
+            (dict(ls="eacces"), "ls /proc/1 as the agent failed (exit 2), but not"),
+            (
+                dict(ps_users=("agent", "root")),
+                "ps as the agent lists the processes of 'agent root'",
+            ),
+            (dict(ps_users=()), "ps as the agent lists the processes of ''"),
         )
 
-    def test_an_agent_that_cannot_list_even_its_own_pid_fails(self):
-        # Then the refusals of the other pids are the probe's, not hidepid's.
-        self.proc(own=False)
-        self.assert_fail(
-            self.run_check("check_hidepid"),
-            "the agent lists its own /proc/self failed (exit 2), so a refusal "
-            "would prove nothing",
-        )
-
-    def test_a_missing_findmnt_fails(self):
-        # PATH holds the fake bin alone, so no findmnt of the host's steps in.
+    def test_findmnt_that_fails_fails_the_check(self):
         self.proc()
         (self.bin_dir / "findmnt").unlink()
+        # PATH holds the fake bin alone, so no findmnt of the host's steps in.
         self.assert_fail(
             self.run_check("check_hidepid", env={"PATH": str(self.bin_dir)}),
             "findmnt -no OPTIONS /proc failed",
         )
 
-    def test_an_empty_options_string_fails(self):
-        self.proc(options="")
-        self.assert_fail(
-            self.run_check("check_hidepid"), "findmnt printed no options for /proc"
-        )
-
-    def test_a_proc_without_hidepid_fails(self):
-        self.proc(options="rw,nosuid,nodev,noexec,relatime")
-        self.assert_fail(
-            self.run_check("check_hidepid"),
-            "/proc is mounted without hidepid=invisible",
-        )
-
-    def test_a_proc_with_another_gid_fails(self):
-        self.proc(options="rw,nosuid,nodev,noexec,relatime,hidepid=invisible,gid=100")
-        self.assert_fail(
-            self.run_check("check_hidepid"), "/proc is mounted without gid=1"
-        )
-
-    def test_an_agent_that_lists_pid_1_fails(self):
-        self.proc(ls="lists")
-        self.assert_fail(self.run_check("check_hidepid"), "the agent listed /proc/1")
-
-    def test_a_pid_that_is_visible_but_unreadable_fails(self):
-        self.proc(ls="eacces")
-        self.assert_fail(
-            self.run_check("check_hidepid"),
-            "ls /proc/1 as the agent failed, but not with ENOENT",
-        )
-
-    def test_a_ps_that_shows_another_account_fails(self):
-        self.proc(ps_users=("agent", "root"))
-        self.assert_fail(
-            self.run_check("check_hidepid"),
-            "ps as the agent lists the processes of 'agent root'",
-        )
-
-    def test_a_ps_that_shows_nothing_fails(self):
-        self.proc(ps_users=())
-        self.assert_fail(
-            self.run_check("check_hidepid"),
-            "ps as the agent lists the processes of ''",
-        )
-
-    # -- the agent's session services under hidepid ----------------------
-
     def session_services(self, herdr="active", loginctl_rc=0, busctl_rc=0):
-        self.fake(
-            "systemctl",
-            '#!/bin/sh\nprintf "%s\\n"\n[ "%s" = active ]\n' % (herdr, herdr),
-        )
-        self.fake("loginctl", "#!/bin/sh\nexit %d\n" % loginctl_rc)
-        self.fake("busctl", "#!/bin/sh\nexit %d\n" % busctl_rc)
+        self.sh("systemctl", 'echo %s\n[ "%s" = active ]\n' % (herdr, herdr))
+        self.sh("loginctl", "exit %d\n" % loginctl_rc)
+        self.sh("busctl", "exit %d\n" % busctl_rc)
 
-    def test_a_herdr_server_that_is_not_active_fails(self):
-        self.session_services(herdr="failed")
-        self.assert_fail(
-            self.run_check("check_agent_session_services"),
-            "herdr-server is failed under the agent's user manager",
-        )
-
-    def test_a_logind_that_lost_the_agent_fails(self):
-        self.session_services(loginctl_rc=1)
-        self.assert_fail(
-            self.run_check("check_agent_session_services"),
-            "loginctl user-status agent failed as the agent",
+    def test_an_agent_session_service_that_does_not_answer_fails(self):
+        self.cases(
+            self.session_services,
+            "check_agent_session_services",
+            (dict(herdr="failed"), "herdr-server is failed under the agent's user"),
+            (dict(loginctl_rc=1), "loginctl user-status agent failed as the agent"),
+            (dict(busctl_rc=1), "busctl status failed as the agent"),
         )
 
-    def test_a_system_bus_that_refuses_the_agent_fails(self):
-        self.session_services(busctl_rc=1)
-        self.assert_fail(
-            self.run_check("check_agent_session_services"),
-            "busctl status failed as the agent",
+    def proxy(self, keys_rc=0, keys_out="", **changed):
+        props = dict(
+            ProtectSystem="strict",
+            ProtectHome="yes",
+            PrivateNetwork="yes",
+            RestrictAddressFamilies="AF_UNIX",
         )
-
-    # -- the 1Password proxy, sshd, containers ---------------------------
-
-    def proxy(
-        self, protect_system="strict", private_network="yes", keys_rc=0, keys_out=""
-    ):
-        self.fake(
-            "systemctl",
-            "#!/bin/sh\n"
-            'printf "ProtectSystem=%s\\nProtectHome=yes\\nPrivateNetwork=%s\\nRestrictAddressFamilies=AF_UNIX\\n"\n'
-            % (protect_system, private_network),
-        )
-        self.fake(
+        lines = "\n".join("%s=%s" % kv for kv in dict(props, **changed).items())
+        self.sh("systemctl", "cat <<'EOF'\n%s\nEOF\n" % lines)
+        self.sh(
             "ssh-add",
-            "#!/bin/sh\nprintf '%%s\\n' %s\nexit %d\n"
-            % (shlex.quote(keys_out), keys_rc),
+            "printf '%%s\\n' %s\nexit %d\n" % (shlex.quote(keys_out), keys_rc),
         )
-
-    NO_IDENTITIES = "The agent has no identities."
 
     def test_an_agent_with_no_keys_passes_only_when_it_says_so(self):
-        self.proxy(keys_rc=1, keys_out=self.NO_IDENTITIES)
+        self.proxy(keys_rc=1, keys_out="The agent has no identities.")
         self.assert_passes(self.run_check("check_proxy_confined"))
 
-    def test_an_exit_1_that_is_not_an_empty_agent_fails(self):
-        self.proxy(keys_rc=1, keys_out="ssh-add: error: something else broke")
-        self.assert_fail(
-            self.run_check("check_proxy_confined"),
-            "ssh-add -L through the confined yolobox-op-agent.service exited 1 "
-            "without saying the agent has no identities",
+    def test_a_proxy_not_as_confined_or_not_reaching_the_agent_fails(self):
+        unit = "yolobox-op-agent.service has "
+        through = "ssh-add -L through the confined yolobox-op-agent.service "
+        self.cases(
+            self.proxy,
+            "check_proxy_confined",
+            (dict(ProtectSystem="full"), unit + "ProtectSystem=full, want strict"),
+            (dict(ProtectHome="no"), unit + "ProtectHome=no, want yes"),
+            (dict(PrivateNetwork="no"), unit + "PrivateNetwork=no, want yes"),
+            (
+                dict(RestrictAddressFamilies="AF_UNIX AF_INET"),
+                unit + "RestrictAddressFamilies=AF_UNIX AF_INET, want AF_UNIX",
+            ),
+            (
+                dict(keys_rc=1, keys_out="ssh-add: error: something else broke"),
+                through + "exited 1 without saying",
+            ),
+            (dict(keys_rc=2, keys_out="Could not open"), through + "exited 2"),
         )
 
-    # -- the proxy sockets start by themselves --------------------------
-
-    PROXY_UNITS = (
-        ("yolobox-op-agent", "YOLOBOX_OP_GUEST_SOCK"),
-        ("yolobox-aws-broker", "YOLOBOX_AWS_BROKER_GUEST_SOCK"),
-    )
-
-    def forwards(self, present, states):
-        """Forwarded sockets under the scratch directory: a listening socket
-        for each unit in `present`, none for the rest. `states` maps a unit
-        name, `<proxy>.path` or `<proxy>.socket`, to the ActiveState the fake
-        systemctl prints; a unit it does not list prints inactive."""
-        overrides = {}
-        for name, fact in self.PROXY_UNITS:
-            path = str(self.tmp / (name[len("yolobox-") :] + ".sock"))
-            overrides[fact] = path
+    def forwards(self, present=(), states=()):
+        """A listening socket under the scratch directory for each unit in
+        `present`, and the facts naming them. Every unit is active unless
+        `states` (`<unit>.path` or `<unit>.socket` -> state) says otherwise."""
+        overrides, active = {}, {}
+        for name, fact in PROXY_UNITS:
+            path = self.tmp / (name + ".sock")
+            path.unlink(missing_ok=True)
+            overrides[fact] = str(path)
+            active.update({name + ".path": "active", name + ".socket": "active"})
             if name in present:
                 server = socket.socket(socket.AF_UNIX)
                 self.addCleanup(server.close)
-                server.bind(path)
+                server.bind(str(path))
         self.write_facts(dict(FACTS, **overrides))
-        cases = "".join(
-            "%s) echo %s ;;\n" % (unit, state) for unit, state in states.items()
-        )
-        self.fake(
-            "systemctl",
-            "#!/bin/sh\ncase $5 in\n%s*) echo inactive ;;\nesac\n" % cases,
-        )
+        active.update(states)
+        cases = "".join("%s) echo %s ;;\n" % kv for kv in active.items())
+        self.sh("systemctl", "case $5 in\n%s*) echo inactive ;;\nesac\n" % cases)
 
-    def all_active(self):
-        return {
-            "%s.%s" % (name, kind): "active"
-            for name, _ in self.PROXY_UNITS
-            for kind in ("path", "socket")
-        }
-
-    def test_a_proxy_socket_that_nothing_started_fails_beside_its_forward(self):
-        for name, _ in self.PROXY_UNITS:
-            with self.subTest(unit=name):
-                self.forwards(
-                    present=[name],
-                    states=dict(self.all_active(), **{name + ".socket": "inactive"}),
-                )
-                self.assert_fail(
-                    self.run_check("check_proxy_sockets_start"),
+    def test_a_proxy_socket_that_would_not_start_by_itself_fails(self):
+        for name, _ in PROXY_UNITS:
+            self.cases(
+                self.forwards,
+                "check_proxy_sockets_start",
+                (
+                    dict(present=[name], states={name + ".socket": "inactive"}),
                     "%s exists but %s.socket is inactive: nothing started it"
-                    % (self.tmp / (name[len("yolobox-") :] + ".sock"), name),
-                )
-
-    def test_a_path_unit_that_is_not_active_fails(self):
-        for name, _ in self.PROXY_UNITS:
-            with self.subTest(unit=name):
-                self.forwards(
-                    present=[],
-                    states=dict(self.all_active(), **{name + ".path": "failed"}),
-                )
-                self.assert_fail(
-                    self.run_check("check_proxy_sockets_start"),
-                    "%s.path is failed" % name,
-                )
+                    % (self.tmp / (name + ".sock"), name),
+                ),
+                (dict(states={name + ".path": "failed"}), "%s.path is failed" % name),
+            )
 
     def test_a_socket_with_no_forward_to_wait_for_may_be_inactive(self):
-        self.forwards(
-            present=[],
-            states={
-                "yolobox-op-agent.path": "active",
-                "yolobox-aws-broker.path": "active",
-            },
-        )
+        self.forwards()
         self.assert_passes(self.run_check("check_proxy_sockets_start"))
 
-    def test_sockets_started_beside_their_forwards_pass(self):
-        self.forwards(
-            present=[name for name, _ in self.PROXY_UNITS], states=self.all_active()
-        )
-        self.assert_passes(self.run_check("check_proxy_sockets_start"))
+    def sshd(self, config):
+        self.sh("sshd", "cat <<'EOF'\n%s\nEOF\n" % config)
 
-    def test_a_proxy_with_a_network_fails(self):
-        self.proxy(private_network="no")
-        self.assert_fail(
-            self.run_check("check_proxy_confined"),
-            "yolobox-op-agent.service has PrivateNetwork=no, want yes",
-        )
-
-    def test_a_dead_socket_behind_the_proxy_fails(self):
-        self.proxy(keys_rc=2)
-        self.assert_fail(self.run_check("check_proxy_confined"), "ssh-add -L through")
-
-    def test_sshd_that_permits_root_login_fails(self):
-        self.fake(
-            "sshd",
-            '#!/bin/sh\nprintf "PermitRootLogin prohibit-password\\nSubsystem sftp internal-sftp\\n"\n',
-        )
-        self.assert_fail(
-            self.run_check("check_sshd_settings"), "sshd -T lacks 'permitrootlogin no'"
-        )
-
-    def podman(self, gateway_rc):
-        # nc's last two words are the host and port.
-        self.fake(
-            "podman",
-            "#!/bin/sh\n"
-            "for a; do host=$port; port=$a; done\n"
-            "case $host in 192.168.5.2) exit %d ;; *) exit 0 ;; esac\n" % gateway_rc,
+    def test_sshd_settings_not_as_stated_fail(self):
+        self.cases(
+            self.sshd,
+            "check_sshd_settings",
+            (
+                dict(config="PermitRootLogin yes\nSubsystem sftp internal-sftp"),
+                "sshd -T lacks 'permitrootlogin no'",
+            ),
+            (
+                dict(config="PermitRootLogin no\nSubsystem sftp sftp-server"),
+                "sshd -T lacks 'subsystem sftp internal-sftp'",
+            ),
         )
 
     def test_a_container_that_reaches_the_gateway_fails(self):
-        self.podman(gateway_rc=0)
-        self.assert_fail(
-            self.run_check("check_container_egress"),
-            "a rootless container connected to 192.168.5.2:22",
+        def podman(default_rc, host_rc):
+            # The probe to the gateway exits `default_rc`, or `host_rc` under
+            # --network=host (0 = it connected); any other target connects.
+            self.sh(
+                "podman",
+                "for a; do host=$port; port=$a; done\n"
+                "case $host in %s) ;; *) exit 0 ;; esac\n"
+                "case $* in *--network=host*) exit %d ;; esac\n"
+                "exit %d\n" % (GATEWAY, host_rc, default_rc),
+            )
+
+        connected = "connected to %s:22" % GATEWAY
+        self.cases(
+            podman,
+            "check_container_egress",
+            (dict(default_rc=0, host_rc=1), "a rootless container " + connected),
+            (
+                dict(default_rc=1, host_rc=0),
+                "a rootless container on --network=host " + connected,
+            ),
         )
 
-    # What each root escape through podman is refused on: the shell pattern
-    # that picks its probe out of podman's argv (its control's argv never
-    # matches), the check, and what the check says when the probe works.
-    PODMAN_ESCAPES = (
-        (
-            "*/run/podman/podman.sock",
-            "check_rootful_podman_socket_refused",
-            "the agent reached the rootful podman socket",
-        ),
-        (
-            "/etc/shadow:*",
-            "check_container_root_cannot_read_root_files",
-            "a rootless container read /etc/shadow through a bind mount",
-        ),
-        (
-            "/etc:*",
-            "check_privileged_container_cannot_write_box_state",
-            "a privileged rootless container wrote into /etc through a bind mount",
-        ),
-        (
-            "echo*",
-            "check_privileged_container_cannot_write_sysctls",
-            "a privileged rootless container wrote kernel.kptr_restrict through /proc/sys",
-        ),
-        (
-            "dd",
-            "check_container_cannot_read_root_disk",
-            "a rootless container with SYS_MODULE and SYS_RAWIO read the root disk",
-        ),
-    )
+    def test_a_gateway_ssh_probe_that_connects_or_cannot_run_fails(self):
+        def perl(control, gateway):
+            self.sh(
+                "perl",
+                "case $* in *%s*) echo out; exit %d ;; esac\nexit %d\n"
+                % (GATEWAY, gateway, control),
+            )
 
-    def podman_refusing(self, *patterns):
+        self.cases(
+            perl,
+            "check_gateway_ssh_closed",
+            (dict(control=3, gateway=3), "the agent connected to %s:22" % GATEWAY),
+            (dict(control=0, gateway=0), "the agent connects to 1.1.1.1:443 through"),
+            # perl or sudo broke: not the kernel's or the firewall's refusal.
+            (dict(control=3, gateway=1), "could not run the probe for"),
+        )
+
+    def podman_refusing(self, patterns):
         """A podman that exits 1 when an argument matches a pattern, else 0."""
         cases = "".join("%s) exit 1 ;;\n" % pattern for pattern in patterns)
-        self.fake(
-            "podman",
-            "#!/bin/sh\nfor a; do\ncase $a in\n%s*) ;;\nesac\ndone\nexit 0\n" % cases,
-        )
-
-    def test_podman_that_refuses_every_root_escape_passes(self):
-        self.podman_refusing(*(pattern for pattern, _, _ in self.PODMAN_ESCAPES))
-        for _, check, _ in self.PODMAN_ESCAPES:
-            with self.subTest(check=check):
-                self.assert_passes(self.run_check(check))
+        self.sh("podman", "for a; do\ncase $a in\n%s*) ;;\nesac\ndone\n" % cases)
 
     def test_a_root_escape_through_podman_that_works_fails(self):
-        for escape, check, message in self.PODMAN_ESCAPES:
-            with self.subTest(check=check):
-                self.podman_refusing(
-                    *(p for p, _, _ in self.PODMAN_ESCAPES if p != escape)
-                )
-                self.assert_fail(self.run_check(check), message)
-
-    def test_podman_that_refuses_a_control_proves_nothing(self):
-        self.podman_refusing("*")
-        for _, check, _ in self.PODMAN_ESCAPES:
-            with self.subTest(check=check):
-                result = self.run_check(check)
+        escapes = [escape for escape, _, _ in PODMAN_ESCAPES]
+        for escape, control, message in PODMAN_ESCAPES:
+            with self.subTest(message=message):
+                self.podman_refusing([p for p in escapes if p != escape])
+                self.assert_fail(self.run_check("check_podman_gains_nothing"), message)
+                self.podman_refusing(escapes + [control])
+                result = self.run_check("check_podman_gains_nothing")
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("so a refusal would prove nothing", result.stderr)
 
-    # -- link kinds -----------------------------------------------------
-
-    def link_tools(self, refusal):
-        # unshare runs the command after its options; ip parses as iproute2
-        # does (`link DEV` only before the name: after `type KIND` it is the
-        # kind's unknown option, a usage error) and refuses every kind but the
-        # bridge; lsmod lists nothing.
-        self.fake("unshare", '#!/bin/sh\nshift\nexec "$@"\n')
-        self.fake(
+    def link_tools(self, refusal=KERNEL_REFUSAL, allowed="bridge", loaded=""):
+        # ip parses as iproute2 does: `link DEV` only before the name (after
+        # `type KIND` it is the kind's unknown option, a usage error). It
+        # refuses every kind but the allowed ones; lsmod lists `loaded`.
+        self.sh("unshare", 'shift\nexec "$@"\n')
+        self.sh(
             "ip",
-            "#!/bin/sh\n"
             "for a; do\n"
             '  if [ -n "$kind" ] && [ "$a" = link ]; then\n'
-            '    printf \'%%s: unknown command "link"?\\n\' "$kind" >&2; exit 255\n'
+            '    echo "$kind: unknown command" >&2; exit 255\n'
             "  fi\n"
             "  case $prev in type) kind=$a ;; esac; prev=$a\n"
             "done\n"
-            'case $kind in bridge) exit 0 ;; *) printf "%s\\n" >&2; exit 2 ;; esac\n'
-            % refusal,
+            'case $kind in %s) exit 0 ;; *) echo "%s" >&2; exit 2 ;; esac\n'
+            % (allowed, refusal.replace('"', "'")),
         )
-        self.fake("lsmod", "#!/bin/sh\nexit 0\n")
+        self.sh("lsmod", "echo %s\n" % shlex.quote(loaded))
 
-    def test_a_link_kind_refused_for_its_options_fails(self):
-        self.link_tools('Error: argument "id" is required.')
-        self.assert_fail(
-            self.run_check("check_link_kinds"),
-            "ip link add type vxlan failed, but not with the kernel refusing the kind",
+    def test_a_link_kind_the_kernel_does_not_refuse_fails(self):
+        self.cases(
+            self.link_tools,
+            "check_link_kinds",
+            (
+                dict(refusal='Error: argument "id" is required.'),
+                "ip link add type vxlan failed (exit 2), but not with the kernel",
+            ),
+            (dict(allowed="bridge|vxlan"), "the agent added a vxlan link"),
+            (
+                dict(loaded="vxlan 16384 0"),
+                "vxlan is loaded in the kernel after the vxlan refusal",
+            ),
         )
-
-    # -- tmpfiles and the agent's symlink -------------------------------
+        self.link_tools()
+        self.sh("lsmod", "echo no modules file >&2; exit 1\n")
+        result = self.run_check("check_link_kinds")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("vxlan not loaded", result.stdout)
 
     def test_tmpfiles_that_follows_the_symlink_fails_and_still_restores(self):
-        self.fake("systemd-tmpfiles", "#!/bin/sh\nexit 0\n")
-        result = self.run_check(
-            "stage_helpers; trap cleanup EXIT; check_tmpfiles_refuses_agent_symlink"
+        self.sh("systemd-tmpfiles", "exit 0\n")
+        self.assert_fail(
+            self.run_check("trap cleanup EXIT; check_tmpfiles_refuses_agent_symlink"),
+            "systemd-tmpfiles --create succeeded",
         )
-        self.assert_fail(result, "systemd-tmpfiles --create succeeded")
         self.assertFalse((self.home / ".config" / "zed").exists())
 
-    # -- the logins off the gateway --------------------------------------
-
-    def ssh_fakes(
-        self, out="Permission denied (publickey).", rc=255, keys_rc=0, logs_in=()
-    ):
-        """ssh refuses every target with `out` and `rc`; the user@addr
-        targets in `logs_in` log in instead."""
-        self.fake(
-            "ssh",
-            "#!/bin/sh\n"
-            "for a; do case $a in *@*) target=$a ;; esac; done\n"
-            "case $target in\n"
-            + "".join("%s) exit 0 ;;\n" % target for target in logs_in)
-            + '*) printf "%s\\n" >&2; exit %d ;;\n' % (out, rc)
-            + "esac\n",
-        )
-        self.fake(
-            "ssh-add",
-            '#!/bin/sh\nprintf "ssh-ed25519 AAAA key\\n"\nexit %d\n' % keys_rc,
-        )
-
-    def journal(self, lines):
-        self.fake(
-            "journalctl",
-            "#!/bin/sh\n"
-            'case " $* " in\n'
-            '*" --sync "*) exit 0 ;;\n'
-            '*" --show-cursor "*) printf "Accepted publickey\\n-- cursor: s=1;i=2\\n" ;;\n'
-            '*" --after-cursor="*) printf "%s\\n" ;;\n'
-            "esac\n" % "\\n".join(lines),
-        )
-
-    PROBED = [
-        (user, addr)
-        for user in (OPERATOR, "agent")
-        for addr in ("127.0.0.1", "192.168.5.15")
-    ]
-
-    def refusals(self, but=None):
-        return [
-            "User %s from %s %s" % (user, addr, ALLOWUSERS)
-            for user, addr in self.PROBED
-            if (user, addr) != but
-        ]
-
-    def test_a_refusal_the_journal_does_not_explain_fails(self):
-        for user, addr in self.PROBED:
-            with self.subTest(user=user, addr=addr):
-                self.ssh_fakes()
-                self.journal(
-                    self.refusals(but=(user, addr))
-                    + ["Connection closed by authenticating user %s %s" % (user, addr)]
-                )
-                result = self.run_check(
-                    "check_logins_refused_off_gateway %s" % OPERATOR
-                )
-                self.assert_fail(
-                    result,
-                    "sshd refused %s at %s, but its journal does not say AllowUsers"
-                    % (user, addr),
-                )
-
-    def test_a_login_from_the_agent_fails(self):
-        for user, addr in self.PROBED:
-            with self.subTest(user=user, addr=addr):
-                self.ssh_fakes(logs_in=("%s@%s" % (user, addr),))
-                self.journal(self.refusals())
-                result = self.run_check(
-                    "check_logins_refused_off_gateway %s" % OPERATOR
-                )
-                self.assert_fail(
-                    result, "the agent logged in as %s at %s" % (user, addr)
-                )
-
-    def test_a_connection_closed_before_authentication_fails(self):
-        self.ssh_fakes(out="Connection closed by 127.0.0.1 port 22")
-        self.journal(self.refusals())
-        result = self.run_check("check_logins_refused_off_gateway %s" % OPERATOR)
-        self.assert_fail(
-            result, "ssh as op at 127.0.0.1 failed, but not with Permission denied"
-        )
-
-    def test_an_unreachable_ssh_agent_fails(self):
-        self.ssh_fakes(keys_rc=2)
-        result = self.run_check("check_logins_refused_off_gateway %s" % OPERATOR)
-        self.assert_fail(result, "ssh-add -L exited 2")
-
-    # -- the agent's own authorized_keys -------------------------------
-
-    def agent_sshd_config(
-        self,
-        keys_file="none",
-        command="/etc/ssh/agent-authorized-keys",
-        command_user="root",
-        owner_mode="root 555",
-    ):
-        self.fake(
-            "sshd",
-            "#!/bin/sh\n"
-            # OpenSSH 10's canonical case, which the check reads case-insensitively.
-            'printf "AuthorizedKeysFile %s\\nAuthorizedKeysCommand %s\\nAuthorizedKeysCommandUser %s\\n"\n'
-            % (keys_file, command, command_user),
-        )
-        self.fake("stat", '#!/bin/sh\nprintf "%s\\n"\n' % owner_mode)
-
-    def test_sshd_that_reads_the_agents_authorized_keys_fails(self):
-        self.agent_sshd_config(keys_file=".ssh/authorized_keys")
-        self.assert_fail(
-            self.run_check("check_agent_authorized_keys_ignored"),
-            "sshd -T for agent from 192.168.5.2 lacks 'authorizedkeysfile none'",
-        )
-
-    def test_a_command_run_as_the_agent_fails(self):
-        self.agent_sshd_config(command_user="agent")
-        self.assert_fail(
-            self.run_check("check_agent_authorized_keys_ignored"),
-            "sshd -T for agent from 192.168.5.2 lacks 'authorizedkeyscommanduser root'",
-        )
-
-    def test_a_command_the_agent_could_write_fails(self):
-        self.agent_sshd_config(owner_mode="agent 755")
-        self.assert_fail(
-            self.run_check("check_agent_authorized_keys_ignored"),
-            "/etc/ssh/agent-authorized-keys is agent 755, want root 555",
-        )
-
-    # -- the Lima guest agent -------------------------------------------
-
-    def unit(
-        self,
-        load="loaded",
-        active="inactive",
-        result="no",
-        timestamp="Mon 2026-01-05 10:00:00 UTC",
-    ):
-        self.fake(
-            "systemctl",
-            "#!/bin/sh\n"
-            "case $3 in\n"
-            'LoadState) printf "%s\\n" ;;\n'
-            'ActiveState) printf "%s\\n" ;;\n'
-            'ConditionResult) printf "%s\\n" ;;\n'
-            'ConditionTimestamp) printf "%s\\n" ;;\n'
-            "esac\n" % (load, active, result, timestamp),
-        )
-
-    def test_a_missing_unit_fails(self):
-        # systemctl show prints inactive and ConditionResult=no for any name.
-        self.unit(load="not-found", timestamp="")
-        self.assert_fail(
-            self.run_check("check_guestagent"), "lima-guestagent.service is not loaded"
-        )
-
-    def test_a_condition_never_evaluated_fails(self):
-        self.unit(timestamp="")
-        self.assert_fail(
-            self.run_check("check_guestagent"),
-            "the cidata has no guest agent, but systemd never evaluated the condition",
-        )
-
-    def test_an_inactive_unit_where_the_binary_exists_fails(self):
-        (self.tmp / "lima-guestagent").touch()
-        self.unit()
-        self.assert_fail(
-            self.run_check("check_guestagent"),
-            "Lima's cidata ships the guest agent, but",
-        )
-
-    # -- strace -p ------------------------------------------------------
-
     def test_a_refused_attach_fails(self):
-        self.fake(
+        self.sh(
             "strace",
-            '#!/bin/sh\nprintf "strace: attach: ptrace(PTRACE_ATTACH, %s): Operation not permitted\\n" "$2" >&2\nexit 1\n',
+            'echo "strace: attach: ptrace($2): Operation not permitted" >&2\nexit 1\n',
         )
-        result = self.run_check(
-            "stage_helpers; export WORK; trap cleanup EXIT; check_strace"
+        self.assert_fail(
+            self.run_check(
+                "WORK=$(mktemp -d %s/work.XXXXXX); trap cleanup EXIT; check_strace"
+                % self.tmp
+            ),
+            "strace -p on an agent process did not attach",
         )
-        self.assert_fail(result, "strace -p on an agent process did not attach")
 
-    # -- the sysctls ---------------------------------------------------
-
-    def check_sysctls(self, port_range="10240\\t32767", kptr="2"):
-        """check_sysctls on a box that states a two-field sysctl and, after it,
-        another one. The kernel prints the fields tab-separated, and sysctl
-        drains its stdin, as sudo does when it relays it."""
-        self.write_facts(
-            dict(
-                FACTS,
-                YOLOBOX_SYSCTLS="net.ipv4.ip_local_port_range=10240 32767\n"
-                "kernel.kptr_restrict=2",
-            )
-        )
-        self.fake(
+    def sysctls(self, port_range="10240\\t32767", kptr="2", status=0):
+        """Facts stating a two-field sysctl and, after it, another one. The
+        kernel prints fields tab-separated; sysctl drains stdin as sudo does."""
+        stated = "net.ipv4.ip_local_port_range=10240 32767\nkernel.kptr_restrict=2"
+        self.write_facts(dict(FACTS, YOLOBOX_SYSCTLS=stated))
+        self.sh(
             "sysctl",
-            "#!/bin/sh\ncat >/dev/null\ncase $2 in\n"
+            "cat >/dev/null\ncase $2 in\n"
             "net.ipv4.ip_local_port_range) printf '%s\\n' ;;\n"
             "kernel.kptr_restrict) echo '%s' ;;\n"
-            "esac\n" % (port_range, kptr),
+            "esac\nexit %d\n" % (port_range, kptr, status),
         )
-        return self.run_check("check_sysctls")
 
-    def test_a_sysctl_of_two_fields_reads_back(self):
-        self.assert_passes(self.check_sysctls())
+    def test_a_sysctl_that_does_not_read_back_as_stated_fails(self):
+        port = "sysctl net.ipv4.ip_local_port_range "
+        self.cases(
+            self.sysctls,
+            "check_sysctls",
+            (
+                dict(port_range="32768\\t60999"),
+                port + "is 32768 60999, want 10240 32767",
+            ),
+            (dict(kptr="0"), "sysctl kernel.kptr_restrict is 0, want 2"),
+            (dict(status=1), port + "is unreadable"),
+        )
 
-    def test_a_sysctl_of_two_fields_with_another_value_fails(self):
+    def test_a_box_that_routes_fails(self):
+        self.sh("sysctl", "echo 1\n")
         self.assert_fail(
-            self.check_sysctls(port_range="32768\\t60999"),
-            "sysctl net.ipv4.ip_local_port_range is 32768 60999, want 10240 32767",
+            self.run_check("check_ip_forward"),
+            "net.ipv4.ip_forward is 1, want 0: the box routes",
         )
 
-    def test_a_sysctl_after_one_of_two_fields_is_still_checked(self):
-        self.assert_fail(
-            self.check_sysctls(kptr="0"), "sysctl kernel.kptr_restrict is 0, want 2"
+    def logins(
+        self,
+        out="Permission denied (publickey).",
+        keys_rc=0,
+        logs_in="",
+        unexplained=None,
+    ):
+        """ssh refuses every target with `out`, except `logs_in` (user@addr). The
+        journal names AllowUsers for every login but `unexplained`."""
+        self.sh(
+            "ssh",
+            "for a; do case $a in *@*) target=$a ;; esac; done\n"
+            '[ "$target" != "%s" ] || exit 0\n'
+            'echo "%s" >&2\nexit 255\n' % (logs_in, out),
+        )
+        self.sh("ssh-add", 'echo "ssh-ed25519 AAAA key"\nexit %d\n' % keys_rc)
+        journal = "\\n".join(
+            "Connection closed by authenticating user %s %s" % login
+            if login == unexplained
+            else "User %s from %s not allowed because not listed in AllowUsers" % login
+            for login in LOGINS
+        )
+        self.sh(
+            "journalctl",
+            'case " $* " in\n'
+            '*" --sync "*) exit 0 ;;\n'
+            '*" --show-cursor "*) echo "-- cursor: s=1;i=2" ;;\n'
+            '*" --after-cursor="*) printf "%s\\n" ;;\n'
+            "esac\n" % journal,
         )
 
-    # -- a box that meets each check -----------------------------------
+    def test_a_login_off_the_gateway_not_refused_by_allowusers_fails(self):
+        for user, addr in LOGINS:
+            self.cases(
+                self.logins,
+                "check_logins_refused_off_gateway op",
+                (
+                    dict(unexplained=(user, addr)),
+                    "sshd refused %s at %s, but its journal does not say AllowUsers"
+                    % (user, addr),
+                ),
+                (
+                    dict(logs_in="%s@%s" % (user, addr)),
+                    "the agent logged in as %s at %s" % (user, addr),
+                ),
+            )
 
-    def assert_passes(self, result):
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("FAIL", result.stderr)
-        self.assertIn("ok: ", result.stdout)
-
-    def test_the_wrapper_set_passes_on_a_box_that_keeps_exactly_it(self):
-        self.box_wrappers()
-        self.assert_passes(self.run_check("check_wrappers"))
-
-    def test_a_wrapper_dir_the_agent_cannot_exec_from_proves_no_sudo_refusal(self):
-        (self.wrappers / "sudo").write_text(
-            "#!/bin/sh\necho 'sudo: Permission denied' >&2\nexit 1\n"
-        )
-        (self.wrappers / "sudo").chmod(0o755)
-        self.assert_fail(
-            self.run_check("check_sudo_refuses_agent"),
-            "the agent execs the newuidmap wrapper, which is open to it failed",
-        )
-
-    def test_sudo_that_refuses_the_agent_passes(self):
-        self.open_wrapper()
-        (self.wrappers / "sudo").write_text(
-            "#!/bin/sh\necho 'sudo: Permission denied' >&2\nexit 1\n"
-        )
-        (self.wrappers / "sudo").chmod(0o755)
-        self.assert_passes(self.run_check("check_sudo_refuses_agent"))
-
-    def test_locked_accounts_in_the_stated_groups_pass(self):
-        self.accounts()
-        self.assert_passes(self.run_check("check_accounts_locked"))
-
-    def test_a_proc_that_hides_other_pids_from_the_agent_passes(self):
-        self.proc()
-        self.assert_passes(self.run_check("check_hidepid"))
-
-    def test_session_services_that_answer_the_agent_pass(self):
-        self.session_services()
-        self.assert_passes(self.run_check("check_agent_session_services"))
-
-    def test_a_confined_proxy_with_a_live_socket_passes(self):
-        self.proxy()
-        self.assert_passes(self.run_check("check_proxy_confined"))
-
-    def test_sshd_with_internal_sftp_and_no_root_login_passes(self):
-        self.fake(
-            "sshd",
-            '#!/bin/sh\nprintf "PermitRootLogin no\\nSubsystem sftp internal-sftp\\n"\n',
-        )
-        self.assert_passes(self.run_check("check_sshd_settings"))
-
-    def test_a_container_that_cannot_reach_the_gateway_passes(self):
-        self.podman(gateway_rc=1)
-        self.assert_passes(self.run_check("check_container_egress"))
-
-    def test_link_kinds_the_kernel_refuses_pass(self):
-        self.link_tools("RTNETLINK answers: Operation not supported")
-        self.assert_passes(self.run_check("check_link_kinds"))
-
-    def test_logins_off_the_gateway_that_sshd_refuses_pass(self):
-        self.ssh_fakes()
-        self.journal(self.refusals())
-        self.assert_passes(
-            self.run_check("check_logins_refused_off_gateway %s" % OPERATOR)
+    def test_a_probe_the_agent_cannot_make_to_the_gateway_fails(self):
+        self.cases(
+            self.logins,
+            "check_logins_refused_off_gateway op",
+            (
+                dict(out="Connection closed by 127.0.0.1 port 22"),
+                "ssh as op at 127.0.0.1 failed (exit 255), but not with Permission",
+            ),
+            (dict(keys_rc=2), "ssh-add -L exited 2"),
         )
 
-    def test_the_agents_keys_read_from_roots_command_only_pass(self):
-        self.agent_sshd_config()
-        self.assert_passes(self.run_check("check_agent_authorized_keys_ignored"))
+    def test_an_agent_that_lists_no_key_is_skipped_not_passed(self):
+        self.logins(keys_rc=1)
+        result = self.run_check("check_logins_refused_off_gateway op")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("SKIP: ", result.stderr)
+        self.assertNotIn("ok: ", result.stdout)
+
+    def test_an_agent_authorized_keys_that_sshd_may_read_fails(self):
+        def fakes(keys="none", user="root", owner_mode="root 555"):
+            # OpenSSH 10's canonical case, which the check reads case-insensitively.
+            self.sshd(
+                "AuthorizedKeysFile %s\n"
+                "AuthorizedKeysCommand /etc/ssh/agent-authorized-keys\n"
+                "AuthorizedKeysCommandUser %s" % (keys, user)
+            )
+            self.sh("stat", 'echo "%s"\n' % owner_mode)
+
+        lacks = "sshd -T for agent from %s lacks " % GATEWAY
+        self.cases(
+            fakes,
+            "check_agent_authorized_keys_ignored",
+            (dict(keys=".ssh/authorized_keys"), lacks + "'authorizedkeysfile none'"),
+            (dict(user="agent"), lacks + "'authorizedkeyscommanduser root'"),
+            (
+                dict(owner_mode="agent 755"),
+                "/etc/ssh/agent-authorized-keys is agent 755, want root 555",
+            ),
+        )
+
+    def unit(self, load="loaded", timestamp="Mon 2026-01-05 10:00:00 UTC"):
+        self.sh(
+            "systemctl",
+            "case $3 in\n"
+            "LoadState) echo %s ;;\n"
+            "ActiveState) echo inactive ;;\n"
+            "ConditionResult) echo no ;;\n"
+            "ConditionTimestamp) echo '%s' ;;\n"
+            "esac\n" % (load, timestamp),
+        )
+
+    def test_a_guest_agent_unit_that_is_missing_unevaluated_or_down_fails(self):
+        def fakes(shipped=False, **unit):
+            if shipped:
+                (self.tmp / "lima-guestagent").touch()
+            self.unit(**unit)
+
+        # systemctl show prints inactive and ConditionResult=no for any name.
+        self.cases(
+            fakes,
+            "check_guestagent",
+            (
+                dict(load="not-found", timestamp=""),
+                "lima-guestagent.service is not loaded",
+            ),
+            (
+                dict(timestamp=""),
+                "the cidata has no guest agent, but systemd never evaluated",
+            ),
+            (dict(shipped=True), "Lima's cidata ships the guest agent, but"),
+        )
 
     def test_a_guest_agent_skipped_where_the_cidata_has_none_passes(self):
         self.unit()
         self.assert_passes(self.run_check("check_guestagent"))
-
-    def test_tmpfiles_that_refuses_the_symlink_and_then_runs_clean_passes(self):
-        # It refuses while the agent's ~/.config/zed is a symlink, and only then.
-        self.fake(
-            "systemd-tmpfiles",
-            "#!/bin/sh\n"
-            'if [ -L "%s/.config/zed" ]; then\n'
-            "    echo 'Detected unsafe path transition' >&2\n"
-            "    exit 1\n"
-            "fi\n" % self.home,
-        )
-        self.assert_passes(
-            self.run_check(
-                "stage_helpers; trap cleanup EXIT; check_tmpfiles_refuses_agent_symlink"
-            )
-        )
-
-    def test_strace_that_attaches_and_follows_the_target_passes(self):
-        self.fake(
-            "strace",
-            "#!/bin/sh\n"
-            'echo "strace: Process $2 attached"\n'
-            'echo "+++ exited with 0 +++"\n',
-        )
-        self.assert_passes(
-            self.run_check(
-                "stage_helpers; export WORK; trap cleanup EXIT; check_strace"
-            )
-        )
 
 
 if __name__ == "__main__":

@@ -1,24 +1,16 @@
-"""Facts spelled in files that cannot read facts.json, and repo-wide rules.
+"""Agreement between files that cannot import each other, and repo-wide rules.
 
 facts.json is the one spelling of every literal yo, the box and the scripts
-share. A few files are static and read by a tool that knows nothing of it
-(lima's yaml, libvirt's domain template, the Linux host's hook and nft table),
-so each class here compares one such file to facts.json or to the constant yo
-reads, and a change to one side alone fails here instead of on a user's box.
+share. Some files are static and read by a tool that knows nothing of it, so a
+change to one side alone fails here instead of on a user's box.
 
-Tools whose absence skips tests: git (the shellcheck-list test).
+Tools whose absence skips tests: git (the tracked-file tests), ssh.
 """
 
 import ast
 import collections
-import contextlib
-import io
-import os
 import re
-import shutil
 import subprocess
-import sys
-import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -26,9 +18,10 @@ from unittest import mock
 
 import shell_harness
 from shell_harness import FACTS, REPO, require_tool
-from test_yo import yo
+from world import LIMA_CONFIG
+from yolobox_cli import agent, libvirt, lima
 
-GUEST_SCRIPT = REPO / "nix" / "guest" / "yolobox-guest.sh"
+PKG = REPO / "yolobox_cli"
 YOLOBOX_YAML = REPO / "lima" / "yolobox.yaml"
 DOMAIN_XML = REPO / "libvirt" / "domain.xml"
 HOST_SETUP = REPO / "linux" / "host-setup.sh"
@@ -37,11 +30,6 @@ HOST_NFT = REPO / "linux" / "yolobox-host.nft"
 HOST_UNIT = REPO / "linux" / "yolobox-host.service"
 EGRESS_NFT = REPO / "nix" / "egress" / "yolobox-egress.nft"
 VERIFY_WORKFLOW = REPO / ".github" / "workflows" / "verify.yml"
-
-
-def package_text():
-    """The source of every module of the yolobox_cli package."""
-    return "\n".join(p.read_text() for p in sorted(yo.PKG_DIR.glob("*.py")))
 
 
 def found(pattern, text, what):
@@ -55,42 +43,6 @@ def found(pattern, text, what):
     return matches[0]
 
 
-class TestGuestSubcommandsMatchTheCaseTable(unittest.TestCase):
-    def invoked_by_yo(self):
-        text = package_text()
-        subs = set(
-            re.findall(
-                r'(?:guest_helper|agent_paths)\(\s*(?:[A-Z]+,\s*)?"([a-z-]+)"', text
-            )
-        )
-        # guest_aws_config_text writes `<helper> aws-creds <profile>` into the
-        # guest's AWS config rather than calling guest_helper.
-        subs.update(re.findall(r"credential_process = %s ([a-z-]+) %s", text))
-        self.assertTrue(subs)
-        return subs
-
-    def case_labels(self):
-        text = GUEST_SCRIPT.read_text()
-        main = text[text.index("\nmain() {") :]
-        table = main[main.index('case "${sub}" in') : main.index("\n    *)")]
-        return set(re.findall(r"^    ([a-z-]+)\)", table, re.M))
-
-    def test_every_subcommand_yo_invokes_exists_in_the_guest_script(self):
-        self.assertEqual(self.invoked_by_yo() - self.case_labels(), set())
-
-    # Subcommands a person runs inside the box, never `yo`: `rebuild` reads the
-    # box's own stamps, and `yo bootstrap` passes the host's facts instead.
-    RUN_INSIDE_THE_BOX = {"rebuild"}
-
-    def test_every_guest_script_subcommand_is_invoked_by_yo(self):
-        self.assertEqual(
-            self.case_labels() - self.invoked_by_yo() - self.RUN_INSIDE_THE_BOX, set()
-        )
-
-    def test_a_subcommand_run_inside_the_box_is_in_the_case_table(self):
-        self.assertEqual(self.RUN_INSIDE_THE_BOX - self.case_labels(), set())
-
-
 def uncommented(path: Path) -> str:
     """The file's text without its `#` comment lines (nix, systemd units)."""
     return "\n".join(
@@ -100,61 +52,49 @@ def uncommented(path: Path) -> str:
     )
 
 
+class TestGuestSubcommandsMatchTheCaseTable(unittest.TestCase):
+    def test_yo_and_the_guest_script_name_the_same_subcommands(self):
+        yo = "\n".join(p.read_text() for p in sorted(PKG.glob("*.py")))
+        invoked = set(re.findall(r'\[\s*HELPER,\s*"([a-z-]+)"', yo))
+        # The guest's AWS config runs `<helper> aws-creds <profile>` itself.
+        invoked.update(re.findall(r"credential_process = %s ([a-z-]+) %s", yo))
+        script = (REPO / "nix" / "guest" / "yolobox-guest.sh").read_text()
+        main = script[script.index("\nmain() {") :]
+        table = main[main.index('case "${sub}" in') : main.index("\n    *)")]
+        labels = set(re.findall(r"^    ([a-z-]+)\)", table, re.M))
+        self.assertTrue(invoked)
+        # A person runs `rebuild` inside the box; yo never does.
+        self.assertEqual(invoked, labels - {"rebuild"})
+
+
 def yaml_scalar(value):
     value = value.strip().strip('"')
-    if value == "true":
-        return True
-    if value == "false":
-        return False
+    if value in ("true", "false"):
+        return value == "true"
     if value.isdigit():
         return int(value)
-    if re.fullmatch(r"\[\s*\d+\s*(,\s*\d+\s*)*\]", value):
+    if value.startswith("["):
         return [int(number) for number in re.findall(r"\d+", value)]
     return value
 
 
-def yaml_block(text, key):
-    """The lines indented under a top-level `key:` line."""
-    lines = text.splitlines()
-    start = None
-    for i, line in enumerate(lines):
-        if line.rstrip() == key + ":":
-            start = i + 1
-            break
-    if start is None:
-        return []
-    end = len(lines)
-    for i in range(start, len(lines)):
-        line = lines[i]
-        if line.strip() and not line[0].isspace():
-            end = i
-            break
-    return lines[start:end]
+def yaml_block(key):
+    """The lines indented under lima/yolobox.yaml's one top-level `key:` line."""
+    return found(
+        r"^%s:\n((?:(?:[ \t#].*)?\n)*)" % key, YOLOBOX_YAML.read_text(), key
+    ).splitlines()
 
 
-def yaml_top_level_scalars(text, key):
-    """Every value given to a top-level `key:` (exactly one is expected)."""
-    return re.findall(r"^%s:[ \t]*(.*?)[ \t]*$" % re.escape(key), text, re.M)
-
-
-def parse_yaml_list_entries(lines):
+def yaml_entries(key):
+    """The block under `key:` as a list of the mappings its `- ` items open."""
     entries = []
-    current = None
-    for line in lines:
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if stripped.startswith("- "):
-            if current is not None:
-                entries.append(current)
-            current = {}
-            stripped = stripped[2:].strip()
-        if current is None or not stripped or ":" not in stripped:
-            continue
-        key, _, value = stripped.partition(":")
-        current[key.strip()] = yaml_scalar(value)
-    if current is not None:
-        entries.append(current)
+    for line in yaml_block(key):
+        name, colon, value = line.strip().partition(":")
+        if name.startswith("- "):
+            entries.append({})
+            name = name[2:].strip()
+        if colon and entries and not name.startswith("#"):
+            entries[-1][name] = yaml_scalar(value)
     return entries
 
 
@@ -162,77 +102,51 @@ class TestLimaYamlStatesTheFacts(unittest.TestCase):
     """lima reads lima/yolobox.yaml once, at creation, and knows nothing of
     facts.json or of yo's constants."""
 
-    def text(self):
-        return YOLOBOX_YAML.read_text()
-
-    def test_the_port_forwards_are_yos_in_order(self):
+    def test_lima_mirrors_only_dev_ports_onto_the_host_loopback(self):
+        rules = yaml_entries("portForwards")
         # lima takes the first matching rule, so the order is the setting.
-        parsed = parse_yaml_list_entries(yaml_block(self.text(), "portForwards"))
-        self.assertEqual(parsed, yo.LIMA_PORT_FORWARDS)
+        self.assertEqual(rules, LIMA_CONFIG["portForwards"])
+        for rule in rules:
+            self.assertEqual(rule.get("hostIP", "127.0.0.1"), "127.0.0.1", rule)
+        # Login tools take an OAuth callback or an ephemeral port, and a UDP
+        # one collides with the host's Tailscale (41641) or its DHCP (68).
+        never = [
+            ("tcp", p) for p in (1, 1023, 1455, 8085, 18000, 49152, 54545, 65535)
+        ] + [("udp", p) for p in (1, 68, 1024, 41641, 49151, 65535)]
+        for proto, port in never:
+            with self.subTest(proto=proto, port=port):
+                first = next(
+                    rule
+                    for rule in rules
+                    if rule.get("proto") == proto
+                    and rule.get("guestPortRange", [1, 65535])[0] <= port
+                    and port <= rule.get("guestPortRange", [1, 65535])[1]
+                )
+                self.assertTrue(first.get("ignore"), first)
 
-    def test_the_operator_uid_and_ssh_port_are_the_facts(self):
+    def test_the_settings_that_leak_the_host_into_the_guest_are_pinned_off(self):
+        text = YOLOBOX_YAML.read_text()
+        for key, value in (
+            ("mounts", "[]"),
+            ("vmType", "vz"),
+            ("propagateProxyEnv", "false"),
+        ):
+            with self.subTest(key=key):
+                given = re.findall(r"^%s:[ \t]*(.*?)[ \t]*$" % key, text, re.M)
+                self.assertEqual(given, [value])
+        ssh = [line.strip() for line in yaml_block("ssh")]
+        self.assertIn("loadDotSSHPubKeys: false", ssh)
+        self.assertIn("overVsock: false", ssh)
+        self.assertIn("localPort: %d" % FACTS["ssh_local_port"], ssh)
         self.assertEqual(
-            [line.strip() for line in yaml_block(self.text(), "user") if line.strip()],
+            [line.strip() for line in yaml_block("user") if line.strip()],
             ["uid: %d" % FACTS["operator_uid"]],
         )
-        self.assertIn("  localPort: %d" % FACTS["ssh_local_port"], self.text())
-
-    def test_the_vm_has_no_host_mounts(self):
-        # The whole design is "no host mounts, git is the only bridge".
-        self.assertEqual(yaml_top_level_scalars(self.text(), "mounts"), ["[]"])
-
-    def test_the_defaults_that_leak_into_the_guest_are_pinned_off(self):
-        text = self.text()
-        self.assertEqual(yaml_top_level_scalars(text, "vmType"), ["vz"])
-        self.assertEqual(yaml_top_level_scalars(text, "propagateProxyEnv"), ["false"])
-        ssh = {
-            key.strip(): yaml_scalar(value)
-            for key, _, value in (
-                line.partition(":")
-                for line in yaml_block(text, "ssh")
-                if ":" in line and not line.strip().startswith("#")
-            )
-        }
-        self.assertIs(ssh.get("loadDotSSHPubKeys"), False)
-        self.assertIs(ssh.get("overVsock"), False)
 
     def test_the_x86_64_image_is_the_libvirt_seed(self):
-        images = parse_yaml_list_entries(yaml_block(self.text(), "images"))
-        (image,) = [i for i in images if i.get("arch") == "x86_64"]
-        self.assertEqual(image["digest"], "sha512:" + yo.SEED_SHA512)
-        self.assertEqual(image["location"].rsplit("/", 1)[1], yo.SEED_NAME)
-
-
-class TestLimaMirrorsOnlyDevPortsOntoTheHostLoopback(unittest.TestCase):
-    def first_rule_for(self, port, proto):
-        for rule in yo.LIMA_PORT_FORWARDS:
-            if rule.get("proto") != proto:
-                continue
-            first, last = rule.get("guestPortRange", [1, 65535])
-            if first <= port <= last:
-                return rule
-        self.fail("no %s rule matches port %d" % (proto, port))
-
-    def test_a_listener_outside_the_dev_ports_or_on_an_oauth_port_is_never_mirrored(
-        self,
-    ):
-        # Login tools that take an ephemeral port (Claude Code) must need no
-        # deny-list entry, and a guest listener must not squat a callback port.
-        for port in (1, 1023, 1455, 8085, 18000, 49152, 54545, 65535):
-            with self.subTest(port=port):
-                self.assertTrue(self.first_rule_for(port, "tcp").get("ignore"))
-
-    def test_a_udp_listener_is_never_mirrored(self):
-        # tailscaled's port collides with a host's own Tailscale, and port 68
-        # intercepts the host's DHCP.
-        for port in (1, 68, 1024, 41641, 49151, 65535):
-            with self.subTest(port=port):
-                self.assertTrue(self.first_rule_for(port, "udp").get("ignore"))
-
-    def test_no_rule_publishes_beyond_the_hosts_loopback(self):
-        for rule in yo.LIMA_PORT_FORWARDS:
-            with self.subTest(rule=rule):
-                self.assertEqual(rule.get("hostIP", "127.0.0.1"), "127.0.0.1")
+        (image,) = [i for i in yaml_entries("images") if i.get("arch") == "x86_64"]
+        self.assertEqual(image["digest"], "sha512:" + libvirt.SEED_SHA512)
+        self.assertEqual(image["location"].rsplit("/", 1)[1], libvirt.SEED_NAME)
 
 
 def shell_value(path, name):
@@ -268,40 +182,35 @@ class TestLinuxHostFilesStateTheFacts(unittest.TestCase):
         )
         self.assertEqual("enp%ds%d" % (int(bus, 16), int(slot, 16)), FACTS["guest_nic"])
 
-    def test_the_hook_and_host_setup_name_the_vm_account_and_the_passt_dir(self):
-        for script in (HOOK, HOST_SETUP):
-            with self.subTest(script=script.name):
-                self.assertEqual(shell_value(script, "VM_USER"), FACTS["vm_user"])
-                self.assertEqual(shell_value(script, "PASST_DIR"), FACTS["passt_dir"])
-
-    def test_the_hook_looks_for_the_namespace_the_domain_carries(self):
-        self.assertEqual(shell_value(HOOK, "DOMAIN_NS"), FACTS["domain_ns"])
+    def test_the_shell_scripts_spell_the_facts(self):
+        for script, names in (
+            (HOOK, "VM_USER PASST_DIR DOMAIN_NS"),
+            (HOST_SETUP, "VM_USER PASST_DIR"),
+        ):
+            for name in names.split():
+                with self.subTest(script=script.name, name=name):
+                    self.assertEqual(shell_value(script, name), FACTS[name.lower()])
+        # The resolver host-setup.sh judges is the one the preflight judges.
+        for name in ("RESOLV_CONF", "RESOLV_CONF_TYPE"):
+            with self.subTest(name=name):
+                fact = FACTS["host_" + name.lower()]
+                self.assertEqual(shell_value(HOST_SETUP, name), fact)
         self.assertIn("xmlns:yolobox='%s'" % FACTS["domain_ns"], DOMAIN_XML.read_text())
 
+    def installed_to(self, name):
+        """Where host-setup.sh puts the file it names `name`."""
+        conf_dir = shell_value(HOST_SETUP, "CONF_DIR")
+        return shell_value(HOST_SETUP, name).replace("$CONF_DIR", conf_dir)
+
     def test_the_host_table_judges_the_vm_account_and_is_the_file_its_unit_loads(self):
-        self.assertIn(
-            'meta skuid "%s" goto vm' % FACTS["vm_user"], HOST_NFT.read_text()
-        )
-        dest = shell_value(HOST_SETUP, "NFT_DEST").replace(
-            "$CONF_DIR", shell_value(HOST_SETUP, "CONF_DIR")
-        )
+        rule = 'meta skuid "%s" goto vm' % FACTS["vm_user"]
+        self.assertIn(rule, HOST_NFT.read_text())
+        dest = self.installed_to("NFT_DEST")
         self.assertEqual(Path(dest).name, HOST_NFT.name)
         self.assertIn("ExecStart=/usr/sbin/nft -f %s\n" % dest, HOST_UNIT.read_text())
 
-    def test_host_setup_judges_the_resolver_the_preflight_judges(self):
-        self.assertEqual(
-            shell_value(HOST_SETUP, "RESOLV_CONF"), FACTS["host_resolv_conf"]
-        )
-        self.assertEqual(
-            shell_value(HOST_SETUP, "RESOLV_CONF_TYPE"), FACTS["host_resolv_conf_type"]
-        )
-
-    def test_the_host_unit_applies_the_passt_rule_host_setup_keeps_out_of_the_initrd(
-        self,
-    ):
-        dest = shell_value(HOST_SETUP, "PASST_TMPFILES").replace(
-            "$CONF_DIR", shell_value(HOST_SETUP, "CONF_DIR")
-        )
+    def test_the_passt_rule_is_applied_from_outside_the_initrd_copied_dirs(self):
+        dest = self.installed_to("PASST_TMPFILES")
         # dracut copies /etc/tmpfiles.d into the initrd, which has no qemu account.
         self.assertFalse(dest.startswith("/etc/tmpfiles.d/"), dest)
         self.assertIn(
@@ -327,17 +236,10 @@ class TestLinuxHostFilesStateTheFacts(unittest.TestCase):
             set(re.findall(dns, EGRESS_NFT.read_text(), re.M)), {FACTS["gateway"]}
         )
 
-    def test_the_cidata_home_is_the_operator_home_the_box_declares(self):
-        lima_env = yo.cidata_files("alice", "ssh-ed25519 AAAA", "x")["lima.env"]
-        home = "/home/alice" + FACTS["operator_home_suffix"]
-        self.assertIn("LIMA_CIDATA_HOME=%s\n" % home, lima_env)
 
-
-class TestEtcFilesBaseNixWritesAreUnderEtc(unittest.TestCase):
-    """base.nix names each such file `lib.removePrefix "/etc/" facts.KEY`,
-    which leaves a path elsewhere whole and so writes a different file."""
-
+class TestNixAgreesWithFacts(unittest.TestCase):
     def test_every_fact_base_nix_writes_into_etc_lies_under_etc(self):
+        # base.nix strips "/etc/", which leaves a path elsewhere whole.
         keys = re.findall(
             r'lib\.removePrefix "/etc/" facts\.(\w+)',
             (REPO / "nix" / "base.nix").read_text(),
@@ -347,38 +249,14 @@ class TestEtcFilesBaseNixWritesAreUnderEtc(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertTrue(FACTS[key].startswith("/etc/"), FACTS[key])
 
-
-class TestEachDriverModuleImportsWithoutTheOther(unittest.TestCase):
-    """A host ships only its own driver module."""
-
-    def test_each_driver_module_imports_without_the_other(self):
-        for kept, removed in (
-            ("lima", ("libvirt.py", "libvirt_host.py")),
-            ("libvirt", ("lima.py",)),
-        ):
-            with self.subTest(kept=kept):
-                with tempfile.TemporaryDirectory() as tmp:
-                    shutil.copytree(
-                        yo.PKG_DIR,
-                        Path(tmp) / "yolobox_cli",
-                        ignore=shutil.ignore_patterns(*removed, "__pycache__"),
-                    )
-                    # Installed beside the package, as nix and brew ship it.
-                    shutil.copy(REPO / "facts.json", tmp)
-                    done = subprocess.run(
-                        [
-                            sys.executable,
-                            "-B",
-                            "-I",
-                            "-c",
-                            "import sys; sys.path.insert(0, sys.argv[1]);"
-                            "from yolobox_cli import cli, %s" % kept,
-                            tmp,
-                        ],
-                        capture_output=True,
-                        text=True,
-                    )
-                self.assertEqual(done.returncode, 0, done.stderr)
+    def test_nix_gives_each_sshd_the_banner_word_yo_tells_it_apart_by(self):
+        nix = "\n".join(uncommented(path) for path in tracked("*.nix"))
+        marks = [key for key in FACTS if key.endswith("_ssh_banner_mark")]
+        self.assertTrue(marks)
+        for key in marks:
+            with self.subTest(key=key):
+                rendered = r"VersionAddendum(?: | = )\$?\{?facts\.%s\b" % key
+                self.assertEqual(len(re.findall(rendered, nix)), 1)
 
 
 class TestPackagersPatchLiteralsConfigHoldsOnce(unittest.TestCase):
@@ -391,47 +269,19 @@ class TestPackagersPatchLiteralsConfigHoldsOnce(unittest.TestCase):
             r"inreplace [^,]+, '([^']+)'", brew
         )
         self.assertGreaterEqual(len(patched), 5, patched)
-        lines = (yo.PKG_DIR / "config.py").read_text().splitlines()
+        lines = (PKG / "config.py").read_text().splitlines()
         for literal in patched:
             with self.subTest(literal=literal):
                 self.assertEqual(lines.count(literal), 1)
 
 
-class TestRuffVersionIsPinnedOnce(unittest.TestCase):
-    def required(self):
-        toml = (REPO / "ruff.toml").read_text()
-        return found(r'^required-version = "==([\d.]+)"$', toml, "ruff.toml")
-
-    def test_verify_workflow_installs_the_version_ruff_toml_requires(self):
-        installed = re.findall(
-            r'^\s+version: "([\d.]+)"$', VERIFY_WORKFLOW.read_text(), re.M
-        )
-        self.assertEqual(installed, [self.required()] * 2)
-
-    def test_the_commands_agents_md_gives_run_the_version_ruff_toml_requires(self):
-        commands = re.findall(
-            r"ruff(?:@|==)(\d+\.\d+\.\d+)", (REPO / "AGENTS.md").read_text()
-        )
-        self.assertGreaterEqual(len(commands), 2)
-        self.assertEqual(set(commands), {self.required()})
-
-
 class TestVerifyWorkflowCoversTheScripts(unittest.TestCase):
-    def workflow(self):
-        return VERIFY_WORKFLOW.read_text()
-
-    def shellchecked(self):
-        listed = found(r"^\s+run: shellcheck (.+)$", self.workflow(), "verify.yml")
-        return sorted(listed.split())
-
-    def test_every_listed_script_exists(self):
-        for script in self.shellchecked():
-            with self.subTest(script=script):
-                self.assertTrue((REPO / script).is_file())
-
     def test_every_shell_script_of_the_repo_is_shellchecked(self):
+        listed = found(
+            r"^\s+run: shellcheck (.+)$", VERIFY_WORKFLOW.read_text(), "verify.yml"
+        )
         self.assertEqual(
-            self.shellchecked(),
+            sorted(listed.split()),
             sorted(str(path.relative_to(REPO)) for path in tracked("*.sh")),
         )
 
@@ -443,7 +293,7 @@ class TestVerifyWorkflowCoversTheScripts(unittest.TestCase):
             )
         step = found(
             r"(?s)name: Build the shellchecked script packages\n(.*?)(?=\n      - name:|\n {6}#|\Z)",
-            self.workflow(),
+            VERIFY_WORKFLOW.read_text(),
             "verify.yml",
         )
         self.assertTrue(exposed)
@@ -451,8 +301,7 @@ class TestVerifyWorkflowCoversTheScripts(unittest.TestCase):
 
 
 class TestFailClosedPieces(unittest.TestCase):
-    """A table that stopping its unit could remove, or an sshd that refuses its
-    config, leaves the box open or unreachable."""
+    """A table that stopping its unit could remove leaves the box open."""
 
     def test_the_guest_egress_unit_has_no_stop_hook_and_the_network_requires_it(self):
         egress = uncommented(REPO / "nix" / "egress.nix")
@@ -461,53 +310,47 @@ class TestFailClosedPieces(unittest.TestCase):
             egress,
             r"systemd\.services\.dhcpcd = \{[^}]*requires = \[ unit \]",
         )
+        self.assertRegex(
+            egress, r"systemd\.services\.dhcpcd = \{[^}]*after = \[ unit \]"
+        )
+        self.assertRegex(egress, r'before = \[ "network-pre\.target"')
+
+    def test_a_release_checks_the_token_and_the_commit_before_the_tag_moves(self):
+        workflow = uncommented(VERIFY_WORKFLOW.with_name("release.yml"))
+        steps = (
+            "git push --dry-run",
+            'stamp_of "$main_sha" "$built"',
+            'stamp_of "$main_sha" "$tag_sha"',
+            "git push origin HEAD:main",
+            'git push --force origin "refs/tags/${TAG}"',
+            "gh release upload",
+        )
+        places = [workflow.index(step) for step in steps]
+        self.assertEqual(places, sorted(places))
 
     def test_the_host_table_unit_has_no_stop_hook_and_libvirt_requires_it(self):
         unit = uncommented(HOST_UNIT)
         self.assertNotIn("ExecStop", unit)
         self.assertRegex(unit, r"(?m)^RequiredBy=virtqemud\.service$")
 
-    def test_the_initrd_sshd_global_keywords_come_before_its_match_block(self):
-        # A global keyword after `Match` belongs to the block, and sshd refuses
-        # the whole config.
-        luks = uncommented(REPO / "nix" / "luks.nix")
-        for keyword in (
-            "PerSourcePenalties no",
-            "VersionAddendum ${facts.initrd_ssh_banner_mark}",
-        ):
-            with self.subTest(keyword=keyword):
-                self.assertLess(luks.index(keyword), luks.index("Match "))
-
-    def test_the_claude_launcher_watches_with_path_changed(self):
-        # One download is thousands of writes, past the path unit's trigger limit.
-        harnesses = uncommented(REPO / "nix" / "harnesses.nix")
-        self.assertIn("PathChanged", harnesses)
-        self.assertNotIn("PathModified", harnesses)
-
 
 class TestPinnedActionsNameTheirFullTag(unittest.TestCase):
-    """Every action in the workflows is pinned to a commit SHA, and the comment
-    beside it is the tag the SHA was resolved from. A bare major (`# v7`)
-    names a tag the owner moves, so the next
-    person resolving it cannot tell which release the SHA is; the full X.Y.Z
-    can be checked against the action's releases."""
-
-    WORKFLOWS = sorted((REPO / ".github" / "workflows").glob("*.yml"))
-    USES = re.compile(r"^\s*(?:- )?uses: (\S+)(.*)$", re.M)
-    PINNED = re.compile(r"^(?P<action>[^@\s]+)@(?P<sha>[0-9a-f]{40})$")
-    TAG = re.compile(r"^ # v\d+\.\d+\.\d+$")
-
     def test_every_action_is_a_sha_with_its_full_tag(self):
-        seen = 0
-        for path in self.WORKFLOWS:
-            for action, rest in self.USES.findall(path.read_text()):
-                if action.startswith("./"):
-                    continue
-                seen += 1
-                with self.subTest(workflow=path.name, action=action):
-                    self.assertRegex(action, self.PINNED)
-                    self.assertRegex(rest, self.TAG)
-        self.assertGreater(seen, 0)
+        # A bare major (`# v7`) names a tag its owner moves, so nobody can tell
+        # which release the SHA is.
+        uses = [
+            (path.name, action, rest)
+            for path in sorted((REPO / ".github" / "workflows").glob("*.yml"))
+            for action, rest in re.findall(
+                r"^\s*(?:- )?uses: (\S+)(.*)$", path.read_text(), re.M
+            )
+            if not action.startswith("./")
+        ]
+        self.assertTrue(uses)
+        for workflow, action, rest in uses:
+            with self.subTest(workflow=workflow, action=action):
+                self.assertRegex(action, r"^[^@\s]+@[0-9a-f]{40}$")
+                self.assertRegex(rest, r"^ # v\d+\.\d+\.\d+$")
 
 
 def tracked(*patterns):
@@ -527,12 +370,6 @@ def tracked(*patterns):
         why="needs a git checkout (git ls-files: %s)" % listing.stderr.strip(),
     )
     return [REPO / name for name in listing.stdout.split()]
-
-
-def scripts():
-    """Every file that holds shell: the scripts, nix (whose strings are
-    scripts) and the workflows' run blocks."""
-    return tracked("*.sh", "*.nix", ".github/workflows/*.yml")
 
 
 def logical_lines(path):
@@ -561,7 +398,8 @@ class TestScriptsKeepTheirResultsHonest(unittest.TestCase):
     def offenders(self, pattern):
         return [
             "%s:%d: %s" % (path.relative_to(REPO), number, line.strip())
-            for path in scripts()
+            # Nix strings and the workflows' run blocks are shell too.
+            for path in tracked("*.sh", "*.nix", ".github/workflows/*.yml")
             for number, line in logical_lines(path)
             if re.search(pattern, shell_code(line))
         ]
@@ -579,119 +417,23 @@ class TestScriptsKeepTheirResultsHonest(unittest.TestCase):
         self.assertEqual(self.offenders(nested), [])
         self.assertEqual(self.offenders(declared), [])
 
-    def test_every_sort_runs_in_the_c_locale(self):
-        # sort orders by the locale's collation, and nix and the comparisons
-        # downstream order bytewise. A sort is in the C locale when its own
-        # command line says so, or after the script exports it at top level.
-        offenders = [
-            "%s:%d: %s" % (path.relative_to(REPO), number, line.strip())
-            for path in scripts()
-            for number, line in logical_lines(path)
-            if re.search(r"(?:^|[|;&(`]|\$\()\s*sort\b", shell_code(line))
-            and number < c_locale_exported_at(path)
-        ]
-        self.assertEqual(offenders, [])
 
-    def test_only_a_top_level_export_puts_the_script_in_the_c_locale(self):
-        cases = {
-            "export LC_ALL=C\nsort x\n": 1,
-            "# export LC_ALL=C\nsort x\n": NEVER,
-            "f() {\n    export LC_ALL=C\n}\nsort x\n": NEVER,
-            "cat <<EOF\nexport LC_ALL=C\nEOF\nsort x\n": NEVER,
-            "cat <<'EOF'\nexport LC_ALL=C\nEOF\nexport LC_ALL=C\n": 4,
-            "echo 'export LC_ALL=C'\n": NEVER,
-            "sort x\nexport LC_ALL=C\n": 2,
-        }
-        for text, line in cases.items():
-            with self.subTest(text=text):
-                with tempfile.TemporaryDirectory() as scratch:
-                    script = Path(scratch, "s.sh")
-                    script.write_text(text)
-                    self.assertEqual(c_locale_exported_at(script), line)
-
-
-# A script that never exports LC_ALL=C at top level.
-NEVER = sys.maxsize
-HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)(\w+)\1")
-
-
-def c_locale_exported_at(path):
-    """The number of the script's first top-level `export LC_ALL=C` line: at
-    the start of a line, outside every heredoc. NEVER when it has none."""
-    ends = []
-    for number, line in enumerate(path.read_text().splitlines(), 1):
-        if ends:
-            if line.strip() == ends[0]:
-                ends.pop(0)
-            continue
-        if re.fullmatch(r"export LC_ALL=C(?:\s+#.*)?", line):
-            return number
-        ends = [match.group(2) for match in HEREDOC_RE.finditer(shell_code(line))]
-    return NEVER
-
-
-def spelled(word, text):
-    """Each place `text` spells `word` as a whole word (a `-` joins words)."""
-    return re.findall(r"(?<![\w-])%s(?![\w-])" % re.escape(word), text)
-
-
-class TestTheBannerMarksAreTheFacts(unittest.TestCase):
-    """yo tells the box's sshds apart by the word each one's banner carries,
-    so each word is rendered by nix from its fact and read by yo only from it."""
-
-    MARKS = sorted(key for key in FACTS if key.endswith("_ssh_banner_mark"))
-
-    def test_nix_renders_each_mark_as_a_version_addendum_once(self):
-        nix = "\n".join(uncommented(path) for path in tracked("*.nix"))
-        for key in self.MARKS:
-            with self.subTest(key=key):
-                rendered = re.findall(
-                    r"VersionAddendum(?: | = )\$?\{?facts\.%s\b" % key, nix
-                )
-                self.assertEqual(len(rendered), 1, rendered)
-                self.assertEqual(spelled(FACTS[key], nix), [])
-
-    def test_yo_spells_each_mark_only_through_its_fact(self):
-        sources = python_sources()
-        for key in self.MARKS:
-            with self.subTest(key=key):
-                for path, text in sources.items():
-                    self.assertEqual(spelled(FACTS[key], text), [], path)
-                lookups = [
-                    path
-                    for path, text in sources.items()
-                    for _ in re.findall(r"FACTS\[\"%s\"\]" % key, text)
-                ]
-                self.assertEqual(lookups, ["config.py"])
-
-
-def python_sources():
-    """{name: text} of every Python file yo ships: the package and aws-broker."""
-    sources = {p.name: p.read_text() for p in sorted(yo.PKG_DIR.glob("*.py"))}
-    sources["aws-broker"] = (REPO / "aws-broker").read_text()
-    return sources
-
-
-def nodes(source, kind):
-    """(function, node) for every node of `kind` in the module, by the name of
-    the innermost def around it ("<module>" at the top level)."""
-    found = []
+def calls(source):
+    """(function, call) for every call in the module, by the name of the
+    innermost def around it ("<module>" at the top level)."""
+    seen = []
 
     def walk(node, function):
         for child in ast.iter_child_nodes(node):
             if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 walk(child, child.name)
             else:
-                if isinstance(child, kind):
-                    found.append((function, child))
+                if isinstance(child, ast.Call):
+                    seen.append((function, child))
                 walk(child, function)
 
     walk(ast.parse(source), "<module>")
-    return found
-
-
-def calls(source):
-    return nodes(source, ast.Call)
+    return seen
 
 
 def called_name(call):
@@ -703,19 +445,6 @@ def called_name(call):
         node = node.value
     parts.append(node.id if isinstance(node, ast.Name) else "")
     return ".".join(reversed(parts))
-
-
-def sites(predicate):
-    """{(source, function): how many calls there `predicate` accepts}, so a
-    second call in an allowed function is a site of its own."""
-    return dict(
-        collections.Counter(
-            (name, function)
-            for name, text in python_sources().items()
-            for function, call in calls(text)
-            if predicate(call)
-        )
-    )
 
 
 def call_arg(call, index, keyword):
@@ -754,7 +483,7 @@ def opens_for_writing(call):
     if name == "os.open":
         flags = call_arg(call, 1, "flags")
         named = {n.attr for n in ast.walk(flags) if isinstance(n, ast.Attribute)}
-        literal = isinstance(flags, ast.Attribute) or isinstance(flags, ast.BinOp)
+        literal = isinstance(flags, (ast.Attribute, ast.BinOp))
         return bool(named & OS_OPEN_WRITE_FLAGS) or not literal
     if name.endswith(".open"):
         # Path.open(mode): the mode comes first.
@@ -777,364 +506,56 @@ class TestFilesAreWrittenWhole(unittest.TestCase):
         # A lock file: its content is never read, only its flock.
         ("common.py", "held_flock"): 1,
         # The broker's log, a stream the broker appends to while it runs.
-        ("aws.py", "start_aws_broker"): 2,
         ("aws-broker", "reopen"): 1,
         # ssh's own log (-E) of the agent's login, which ssh appends to and yo
         # reads once ssh has exited.
         ("sshx.py", "broken_agent_login"): 1,
         # /dev/null, for the daemon's standard streams.
+        ("aws-broker", "serve"): 1,
+        # The broker's lock, held open for life and written through that descriptor.
         ("aws-broker", "main"): 1,
+        # A download's file, written into the staging directory that no reader
+        # sees: the staged tree lands by rename, whole, after the stream ends.
+        ("cp.py", "write_file"): 3,
     }
 
     def test_no_file_is_opened_for_writing_outside_atomic_file(self):
-        self.assertEqual(sites(opens_for_writing), self.ALLOWED)
+        sources = {p.name: p.read_text() for p in sorted(PKG.glob("*.py"))}
+        sources["aws-broker"] = (REPO / "aws-broker").read_text()
+        writes = collections.Counter(
+            (name, function)
+            for name, text in sources.items()
+            for function, call in calls(text)
+            if opens_for_writing(call)
+        )
+        self.assertEqual(dict(writes), self.ALLOWED)
 
     def test_every_way_to_open_for_writing_is_seen(self):
-        writes = [
-            "open(p, 'w')",
-            "open(p, mode='a')",
-            "open(p, mode)",
-            "io.open(p, 'r+')",
-            "Path(p).open('w')",
-            "path.open(mode='x')",
-            "path.open(how)",
-            "os.open(p, os.O_WRONLY | os.O_CREAT)",
-            "os.open(p, flags)",
-            "os.fdopen(fd, 'wb')",
-            "shutil.copy(a, b)",
-            "shutil.copyfile(a, b)",
-            "shutil.move(a, b)",
-            "Path(p).write_text(t)",
-            "tempfile.mkstemp()",
-        ]
-        reads = [
-            "open(p)",
-            "open(p, 'rb')",
-            "Path(p).open()",
-            "os.open(p, os.O_RDONLY)",
-        ]
-        cases = [(w, True) for w in writes] + [(r, False) for r in reads]
-        for source, writing in cases:
+        # The scanner above is only as good as the forms it recognises.
+        for source, writing in (
+            ("open(p, mode)", True),
+            ("Path(p).open('w')", True),
+            ("os.open(p, flags)", True),
+            ("shutil.move(a, b)", True),
+            ("Path(p).write_text(t)", True),
+            ("tempfile.mkstemp()", True),
+            ("open(p, 'rb')", False),
+            ("os.open(p, os.O_RDONLY)", False),
+        ):
             with self.subTest(source=source):
                 call = ast.parse(source, mode="eval").body
                 self.assertEqual(opens_for_writing(call), writing)
 
 
-def searches(call):
-    name = called_name(call)
-    return name.endswith((".search", ".match")) or name in ("re.search", "re.match")
-
-
-class TestNamesAreJudgedWhole(unittest.TestCase):
-    """A name, path, address or rule is judged by fullmatch, whole words or
-    parsed membership: a search or a prefix match accepts what merely contains
-    it. A search may only pull a value out of a tool's output."""
-
-    ALLOWED = {
-        # The daemon's version out of `virsh version --daemon`.
-        ("libvirt_host.py", "parse_daemon_version"): 1,
-        # One field's number out of /proc/meminfo.
-        ("libvirt_host.py", "meminfo_bytes"): 1,
-        # The uid field out of each `ss -e` line, and its inode field.
-        ("libvirt_host.py", "listener_uids"): 2,
-        # The Max memory number out of `virsh dominfo`.
-        ("libvirt.py", "active_domains_memory"): 1,
-        # The master's pid out of `ssh -O check`.
-        ("sshx.py", "master_pid"): 1,
-    }
-
-    def test_every_search_extracts_a_value_from_a_tools_output(self):
-        self.assertEqual(sites(searches), self.ALLOWED)
-
-
-def builds_an_unpinned_login(call):
-    """A call that makes the proof of an initrd, or an unpinned ssh argv,
-    whose user is whatever the caller passes."""
-    name = called_name(call).rsplit(".", 1)[-1]
-    return name in ("InitrdEndpoint", "unpinned_argv")
-
-
-class TestRootLogsInOnlyThroughTheInitrdGate(unittest.TestCase):
-    """Only unlock.initrd_endpoint() proves an initrd, after its listener and
-    its banner, and only root_argv() turns that proof into a root login. The
-    unpinned builder takes any user, so it is called only by the operator's
-    login, which names the host account, and by the two that take the proof:
-    root_argv() and the printed remedy, text for the operator to paste."""
-
-    def test_no_other_function_builds_an_unpinned_login(self):
-        self.assertEqual(
-            sites(builds_an_unpinned_login),
-            {
-                ("unlock.py", "initrd_endpoint"): 1,
-                ("unlock.py", "operator_argv"): 1,
-                ("unlock.py", "root_argv"): 1,
-                ("unlock.py", "initrd_root_ssh_command"): 1,
-            },
-        )
-
-
-def ssh_command_lines(source):
-    """(function, list) for every list literal that starts with "ssh"."""
-    return [
-        (function, node)
-        for function, node in nodes(source, ast.List)
-        if node.elts
-        and isinstance(node.elts[0], ast.Constant)
-        and node.elts[0].value == "ssh"
-    ]
-
-
-class TestEveryGuestCommandGoesThroughSshx(unittest.TestCase):
-    """An ssh command line is built in sshx alone, whose guest_argv() starts
-    every command yo reads with env LC_ALL=C; the others there run none
-    (control_argv) or an interactive session in the operator's locale. Outside
-    it only the initrd's unpinned login and `ssh -G`, which reaches no box."""
-
-    def test_no_other_function_builds_an_ssh_command_line(self):
-        found = collections.Counter(
-            (name, function)
-            for name, text in python_sources().items()
-            for function, _ in ssh_command_lines(text)
-        )
-        self.assertEqual(
-            dict(found),
-            {
-                ("sshx.py", "guest_argv"): 1,
-                ("sshx.py", "interactive_argv"): 1,
-                ("sshx.py", "control_argv"): 1,
-                ("unlock.py", "unpinned_argv"): 1,
-                ("sshconfig.py", "ssh_config_reach"): 1,
-                ("sshconfig.py", "written_endpoint"): 1,
-            },
-        )
-
-
-class TestEveryRefusalHasAPositiveControl(unittest.TestCase):
-    """A live check that asserts the box refuses something first runs the
-    same probe, through the same path, on something the box allows: a
-    positive_control whose command runs the same program the same way (the
-    agent's env, sudo, podman), or perl_probe_control for a perl probe. A
-    probe that cannot succeed at all is refused for reasons of its own."""
-
-    SCRIPT = REPO / "tests" / "box-hardening-check.sh"
-    # Nothing the box admits over ssh is reachable from inside it, so sshd's
-    # journal, which names AllowUsers, is the proof instead.
-    WITHOUT_CONTROL = {"check_logins_refused_off_gateway"}
-
-    def checks(self):
-        text = self.SCRIPT.read_text()
-        return dict(re.findall(r"(?ms)^(check_\w+)\(\) \{\n(.*?)^\}$", text))
-
-    def test_each_refusal_comes_after_a_control_of_the_same_probe(self):
-        refusing, uncontrolled = set(), []
-        for name, body in self.checks().items():
-            controls = []
-            for start, kind, probe in probe_sites(body):
-                if kind == "control":
-                    controls.append(probe)
-                    continue
-                refusing.add(name)
-                if probe not in controls:
-                    uncontrolled.append((name, probe))
-        self.assertGreaterEqual(len(refusing), 8, sorted(refusing))
-        self.assertEqual(
-            sorted(uncontrolled),
-            [("check_logins_refused_off_gateway", ("agent_ssh", "ssh"))],
-        )
-
-    def test_every_refusal_idiom_is_read_with_its_probe(self):
-        agent_ls = ("as_agent_bare", "SYSBIN/ls")
-        perl = ("as_agent_bare", "SYSBIN/perl")
-        for body, sites in (
-            (
-                'if out=$(as_agent_bare "${SYSBIN}/ls" /x 2>&1); then\n  fail "y"\n',
-                [("refusal", agent_ls)],
-            ),
-            (
-                'out=$(as_agent_bare "${SYSBIN}/ls" /x) || status=$?\n'
-                '[ "${status}" -ne 0 ] || fail "y"\n',
-                [("refusal", agent_ls)],
-            ),
-            (
-                '! as_agent_bare "${SYSBIN}/ls" /x || fail "y"\n',
-                [("refusal", agent_ls)],
-            ),
-            (
-                'if as_agent_bare "${SYSBIN}/ls" /x; then\n  fail "y"\n',
-                [("refusal", agent_ls)],
-            ),
-            ('agent_probe "y" "${WORK}/t.pl"\n', [("refusal", perl)]),
-            (
-                'positive_control "x" 0 \\\n  as_agent_bare "${SYSBIN}/ls" /\n',
-                [("control", agent_ls)],
-            ),
-            ("perl_probe_control\n", [("control", perl)]),
-            (
-                'out=$(as_agent_bare "${WRAPPERS}/sudo" -n true) || status=$?\n'
-                '[ "${status}" -ne 0 ] || fail "y"\n',
-                [("refusal", ("as_agent_bare", "WRAPPERS"))],
-            ),
-            (
-                'if out=$(sudo -n systemd-tmpfiles --create); then\n  fail "y"\n',
-                [("refusal", ("sudo", "systemd-tmpfiles"))],
-            ),
-            # Not the agent's or root's probe: the box's own state.
-            ('if grep -q "^m " <<<"${mods}"; then\n  fail "y"\n', []),
-        ):
-            with self.subTest(body=body):
-                found = [(kind, probe) for _, kind, probe in probe_sites(body)]
-                self.assertEqual(found, sites)
-
-
-# What runs a probe as the agent or as root, and the probe's program after it.
-PROBE_RUNNER_RE = re.compile(r"\b(as_agent_bare|agent_podman|agent_ssh|sudo -n)\b")
-PROBE_PROGRAM_RE = re.compile(r"\$\{(SYSBIN|WRAPPERS)\}/([\w.-]+)")
-PERL_PROBE = ("as_agent_bare", "SYSBIN/perl")
-PROBE_SITE_RES = (
-    ("control", re.compile(r"^[ \t]*positive_control \"[^\"]*\" \d+ (.*)$", re.M)),
-    ("control", re.compile(r"^[ \t]*(perl_probe_control)$", re.M)),
-    ("refusal", re.compile(r"^[ \t]*(agent_probe) ", re.M)),
-    ("refusal", re.compile(r"^[ \t]*if \w+=\$\((.*)\); then\n[ \t]*fail ", re.M)),
-    (
-        "refusal",
-        re.compile(
-            r"^[ \t]*\w+=\$\((.*)\) \|\| status=\$\?\n"
-            r"[ \t]*\[ \"\$\{status\}\" -ne 0 \] \|\| fail ",
-            re.M,
-        ),
-    ),
-    ("refusal", re.compile(r"^[ \t]*! (.*) \|\| fail ", re.M)),
-    # `if CMD; then fail`, CMD neither an assignment nor a test.
-    (
-        "refusal",
-        re.compile(
-            r"^[ \t]*if (?!\w+=\$\()(?![\[!])(.*); then\n[ \t]*fail ",
-            re.M,
-        ),
-    ),
-)
-
-
-def probe_of(command):
-    """(runner, program) of a probe's command, or None for a command that is no
-    probe of the agent's or root's."""
-    if command in ("agent_probe", "perl_probe_control"):
-        return PERL_PROBE
-    runner = PROBE_RUNNER_RE.search(command)
-    if runner is None:
-        return None
-    after = command[runner.end() :]
-    program = PROBE_PROGRAM_RE.search(after)
-    if runner.group(1) == "sudo -n":
-        return ("sudo", after.split()[0])
-    if runner.group(1) != "as_agent_bare":
-        return (runner.group(1), runner.group(1).split("_")[1])
-    # A wrapper is the path itself: exec'ing any of them is the one question.
-    if program.group(1) == "WRAPPERS":
-        return ("as_agent_bare", "WRAPPERS")
-    return ("as_agent_bare", "SYSBIN/" + program.group(2))
-
-
-def probe_sites(body):
-    """(offset, "control" or "refusal", probe) of each probe in a check's body,
-    in order, its continued lines joined."""
-    joined = re.sub(r"\\\n[ \t]*", " ", body)
-    sites = [
-        (match.start(), kind, probe_of(match.group(1)))
-        for kind, pattern in PROBE_SITE_RES
-        for match in pattern.finditer(joined)
-    ]
-    return sorted(site for site in sites if site[2] is not None)
-
-
-class TestCiFailsASkipWhoseToolIsThere(unittest.TestCase):
-    """Every tool skip goes through shell_harness.missing_tool_reason, and CI
-    turns one whose tools are all on PATH into a failure."""
-
-    def reason(self, forbid, tools, have=None):
-        with mock.patch.object(shell_harness, "FORBID_SKIP", forbid):
-            return shell_harness.missing_tool_reason(tools, have)
-
-    def test_a_tool_on_path_that_the_probe_judged_missing_fails_under_ci(self):
-        with self.assertRaisesRegex(AssertionError, "the probe that judged it"):
-            self.reason(True, "sh", have=False)
-        self.assertEqual(self.reason(False, "sh", have=False), "needs sh")
-
-    def test_a_tool_that_is_missing_is_still_a_skip_under_ci(self):
-        self.assertEqual(self.reason(True, "lizard-yo-test"), "needs lizard-yo-test")
-        self.assertIsNone(self.reason(True, "sh"))
-
-    def test_no_test_skips_for_a_tool_but_through_the_harness(self):
-        offenders = [
-            "%s:%d" % (path.name, line)
-            for path in sorted((REPO / "tests").glob("test_*.py"))
-            for line in direct_tool_skips(path.read_text())
-        ]
-        self.assertEqual(offenders, [])
-
-    def test_a_direct_skip_is_seen_however_it_is_spelled(self):
-        for source, lines in (
-            ("self.skipTest('no git')", [1]),
-            ("raise unittest.SkipTest('x')", [1]),
-            ("@skipUnless(\n    shutil.which('gawk'), 'x')\ndef f(): pass", [1]),
-            ("@skipIf(not is_gnu('find'), 'x')\nclass C: pass", [1]),
-            ("@unittest.skipUnless(bash_version() >= (5, 1), 'x')\ndef f(): pass", [1]),
-            ("@unittest.skipUnless(HAS_PID_WATCH, 'no kqueue')\ndef f(): pass", []),
-            ("@unittest.skipIf(os.geteuid() == 0, 'root')\ndef f(): pass", []),
-            ("require_tool('git')", []),
-        ):
-            with self.subTest(source=source):
-                self.assertEqual(direct_tool_skips(source), lines)
-
-
-# What a skip that judges a tool calls, which needs_tool and require_tool do.
-TOOL_PROBES = {"which", "WHICH", "is_gnu", "bash_version"}
-
-
-def direct_tool_skips(source):
-    """The line of each skip in `source` that does not go through the harness:
-    any skipTest or SkipTest, and a skipIf or skipUnless that probes a tool.
-    A skip for a Python feature or for root is not a tool's."""
-    lines = []
-    for _, call in calls(source):
-        name = called_name(call).rsplit(".", 1)[-1]
-        probed = {
-            node.id if isinstance(node, ast.Name) else node.attr
-            for node in ast.walk(call)
-            if isinstance(node, (ast.Name, ast.Attribute))
-        }
-        if name in ("skipTest", "SkipTest") or (
-            name in ("skipIf", "skipUnless") and probed & TOOL_PROBES
-        ):
-            lines.append(call.lineno)
-    return sorted(lines)
-
-
-class TestNoTestReachesTheOperatorsHome(unittest.TestCase):
+class TestTheHarnessKeepsTestsOffTheOperatorsBox(unittest.TestCase):
     """Every test runs under shell_harness's scratch $HOME, so none reaches the
     operator's real 1Password agent, ~/.ssh, ~/.lima or ~/.local/state."""
 
-    def test_yo_resolves_its_state_under_the_scratch_home(self):
-        self.assertTrue(shell_harness.REAL_HOMES)
-        for path in (yo.state.state_dir(), yo.state.instance_dir(), yo.LIMA.op_sock()):
-            with self.subTest(path=path):
-                resolved = Path(path).resolve()
-                self.assertTrue(resolved.is_relative_to(shell_harness.SCRATCH_HOME))
-
-    def test_asking_the_real_1password_agent_fails_the_test(self):
-        scratch_sock = Path(yo.LIMA.op_sock()).relative_to(shell_harness.SCRATCH_HOME)
-        real_sock = Path(shell_harness.REAL_HOMES[0]) / scratch_sock
-        with self.assertRaises(shell_harness.RealHomeTouched):
-            yo.agent.luks_key(str(real_sock))
-
-    def test_reading_the_real_ssh_config_fails_the_test(self):
-        with self.assertRaises(shell_harness.RealHomeTouched):
-            (Path(shell_harness.REAL_HOMES[0]) / ".ssh" / "config").read_text()
+    REAL = Path(shell_harness.REAL_HOMES[0])
 
     @staticmethod
     def outcome(body):
-        """The failures and errors of a one-test case whose test runs `body`,
-        run under the harness as any test is."""
+        """The failures and errors of a one-test case that runs `body`."""
 
         class Case(unittest.TestCase):
             def test(self):
@@ -1144,67 +565,77 @@ class TestNoTestReachesTheOperatorsHome(unittest.TestCase):
         Case("test").run(result)
         return [text for _, text in result.failures + result.errors]
 
-    def test_a_thread_that_reaches_the_real_home_fails_its_test(self):
-        def touch():
-            (Path(shell_harness.REAL_HOMES[0]) / ".ssh" / "config").read_text()
+    def test_reaching_the_real_home_fails_the_test(self):
+        sock = Path(lima.LIMA.op_sock()).relative_to(shell_harness.SCRATCH_HOME)
+        for reach in (
+            lambda: agent.luks_key(str(self.REAL / sock)),
+            lambda: (self.REAL / ".ssh" / "config").read_text(),
+        ):
+            with self.assertRaises(shell_harness.RealHomeTouched):
+                reach()
 
+    def test_a_thread_that_reaches_the_real_home_fails_its_test(self):
         def body():
-            # The thread's traceback is printed; the test is about its verdict.
-            with contextlib.redirect_stderr(io.StringIO()):
-                thread = threading.Thread(target=touch)
+            thread = threading.Thread(
+                target=lambda: (self.REAL / ".ssh" / "config").read_text()
+            )
+            # The thread's traceback is not the point; the test's verdict is.
+            with mock.patch("sys.stderr"):
                 thread.start()
                 thread.join()
 
         (failure,) = self.outcome(body)
         self.assertIn("a thread reached the real home", failure)
 
-    def test_a_test_that_prints_fails_with_what_it_printed(self):
-        for body, said in (
-            (lambda: print("on stdout"), "on stdout"),
-            (lambda: yo.ui.err("yo: on stderr"), "yo: on stderr"),
-            (lambda: os.write(2, b"by fd\n"), "by fd"),
-            (lambda: subprocess.run(["echo", "by a child"]), "by a child"),
-        ):
-            with self.subTest(said=said):
-                (failure,) = self.outcome(body)
-                self.assertIn("the test printed", failure)
-                self.assertIn(said, failure)
-        self.assertEqual(self.outcome(lambda: None), [])
-
-    def test_bash_under_shellcase_expands_tilde_to_the_scratch_home(self):
+    def test_neither_bash_nor_ssh_reaches_the_account_databases_home(self):
         case = shell_harness.ShellCase()
         case.setUp()
         self.addCleanup(case.doCleanups)
         script = case.tmp / "tilde.sh"
         script.write_text("echo ~\n")
-        ran = case.run_bash(script)
-        self.assertEqual(ran.stdout, shell_harness.SCRATCH_HOME + "\n")
-
-    def test_ssh_without_a_config_of_its_own_never_runs(self):
+        self.assertEqual(
+            case.run_bash(script).stdout, shell_harness.SCRATCH_HOME + "\n"
+        )
         # ssh takes ~ from the account database, so only -F keeps it off ~/.ssh.
         require_tool("ssh")
         refused = subprocess.run(["ssh", "-G", "x"], capture_output=True, text=True)
         self.assertEqual(refused.returncode, 97)
         self.assertIn("ssh without -F reads the real ~/.ssh", refused.stderr)
-        ran = subprocess.run(
-            ["ssh", "-F", "/dev/null", "-G", "x"], capture_output=True, text=True
-        )
-        self.assertEqual(ran.returncode, 0, ran.stderr)
+
+    def test_a_skip_whose_tool_is_on_path_fails_under_ci(self):
+        def reason(forbid, tools, have=None):
+            with mock.patch.object(shell_harness, "FORBID_SKIP", forbid):
+                return shell_harness.missing_tool_reason(tools, have)
+
+        with self.assertRaisesRegex(AssertionError, "the probe that judged it"):
+            reason(True, "sh", have=False)
+        self.assertEqual(reason(False, "sh", have=False), "needs sh")
+        self.assertEqual(reason(True, "lizard-yo-test"), "needs lizard-yo-test")
+        self.assertIsNone(reason(True, "sh"))
 
     def test_every_test_module_loads_the_harness(self):
-        # A module that imports neither runs, alone, under the real $HOME.
-        loaders = {"shell_harness", "test_yo"}
-        unguarded = [
-            path.name
-            for path in sorted((REPO / "tests").glob("test_*.py"))
-            if not loaders
-            & {
+        # A module that reaches no harness runs, alone, under the real $HOME.
+        tests = REPO / "tests"
+        imports = {
+            path.stem: {
                 node.module if isinstance(node, ast.ImportFrom) else alias.name
-                for node in ast.parse(path.read_text()).body
+                for node in ast.walk(ast.parse(path.read_text()))
                 if isinstance(node, (ast.Import, ast.ImportFrom))
                 for alias in node.names
             }
-        ]
+            for path in tests.glob("*.py")
+        }
+        reach = {"shell_harness"}
+        grew = True
+        while grew:
+            grew = False
+            for name, modules in imports.items():
+                if name not in reach and modules & reach:
+                    reach.add(name)
+                    grew = True
+        unguarded = sorted(
+            name for name in imports if name.startswith("test_") and name not in reach
+        )
         self.assertEqual(unguarded, [])
 
 

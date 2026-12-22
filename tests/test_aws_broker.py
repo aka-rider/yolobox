@@ -1,66 +1,80 @@
-"""The AWS broker's request handler, over a real unix socket.
+"""The AWS broker as a process: its command line, its files and its socket.
 
-Tools whose absence skips tests: a Python with `select.kqueue` or
-`os.pidfd_open` (the pid-watch classes).
+Needs a Python with `select.kqueue` or `os.pidfd_open`.
 """
 
 import contextlib
 import fcntl
-import importlib.machinery
-import importlib.util
-import io
 import json
 import os
+import select
 import shutil
+import signal
 import socket
 import stat
 import subprocess
 import sys
 import tempfile
-import select
 import threading
-import types
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest import mock
 
 from shell_harness import REPO
 
-BROKER_PATH = str(REPO / "aws-broker")
-
-
-def load_broker():
-    loader = importlib.machinery.SourceFileLoader("aws_broker", BROKER_PATH)
-    spec = importlib.util.spec_from_loader("aws_broker", loader)
-    module = importlib.util.module_from_spec(spec)
-    sys.modules["aws_broker"] = module
-    loader.exec_module(module)
-    return module
-
-
-broker = load_broker()
-from yolobox_cli import common  # noqa: E402
-
-HAS_PID_WATCH = hasattr(select, "kqueue") or hasattr(os, "pidfd_open")
-# ServedBroker replaces broker.log with a mock; these keep the real writer.
-REAL_LOG = broker.log
-SSO_EXPIRED_STDERR = (
-    "aws: [ERROR]: Error when retrieving token from sso: "
-    "Token has expired and refresh failed"
-)
-DENIED_STDERR = (
-    "aws: [ERROR]: An error occurred (ForbiddenException) when calling the "
-    "GetRoleCredentials operation: No access"
-)
+BROKER = str(REPO / "aws-broker")
+SECRETS = ("s3cr3t-value", "token-value", "AKIAEXAMPLE")
 SSO_BODY = (
-    "the host's SSO session expired: run `aws sso login --profile dev` on the host\n"
+    "the host's SSO session expired: run `aws sso login --profile %s` on the host\n"
 )
 DENIED_BODY = (
-    "AWS denied profile dev's role to your SSO user; the host's `aws` fails the "
+    "AWS denied profile %s's role to your SSO user; the host's `aws` fails the "
     "same way. Ask your AWS admin for access, or use another profile\n"
 )
 OTHER_BODY = "mint failed; the detail is in broker.log on the host\n"
+FAILED_BODY = "request failed; the detail is in broker.log\n"
+HEALTH = b"GET /health HTTP/1.0\r\n\r\n"
+
+# The broker with some of its constants changed, and `prelude` run first to break a
+# standard library call. Without either, a test runs the broker file itself.
+LAUNCH = """
+import importlib.machinery, importlib.util, json, sys
+settings, prelude, path = json.loads(sys.argv.pop(1)), sys.argv.pop(1), sys.argv.pop(1)
+exec(prelude)
+loader = importlib.machinery.SourceFileLoader("aws_broker", path)
+broker = importlib.util.module_from_spec(importlib.util.spec_from_loader("aws_broker", loader))
+loader.exec_module(broker)
+vars(broker).update(settings)
+sys.argv[0] = path
+broker.main()
+"""
+
+# `aws`: records its argv, then answers with the next entry of `answers` (the last one
+# repeats). A "gate" is a FIFO it reads to its end before it answers.
+FAKE_AWS = """#!PYTHON -IS
+import json, os, sys
+here = os.path.dirname(os.path.realpath(__file__))
+with open(here + "/calls", "a") as calls:
+    calls.write(json.dumps(sys.argv[1:]) + "\\n")
+with open(here + "/answers") as handle:
+    answers = json.load(handle)
+answer = answers.pop(0) if len(answers) > 1 else answers[0]
+with open(here + "/answers", "w") as handle:
+    json.dump(answers, handle)
+if "gate" in answer:
+    with open(answer["gate"]) as gate:
+        gate.read()
+sys.stdout.buffer.write(answer["out"].encode("latin-1"))
+sys.stderr.buffer.write(answer["err"].encode("latin-1"))
+sys.exit(answer["code"])
+""".replace("PYTHON", sys.executable)
+
+# An `aws` that hangs, with a grandchild that holds the FIFO $MINT_FIFO open: a reader
+# of the FIFO sees its end only once the grandchild is dead.
+HUNG_AWS = """#!/bin/sh
+sh -c 'exec 3>"$MINT_FIFO"; echo started >&3; exec sleep 600' &
+exec sleep 600
+"""
 
 
 def expires_in(seconds):
@@ -68,1465 +82,711 @@ def expires_in(seconds):
     return moment.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def future(days=1):
-    return (datetime.now(timezone.utc) + timedelta(days=days)).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
-    )
+def answer(out="", err="", code=0, **more):
+    return dict(out=out, err=err, code=code, **more)
 
 
-def process_json(**overrides):
+def credentials(lifetime=86400, **fields):
+    """The answer of an `aws` that succeeds; a field of None is left out."""
     data = {
         "Version": 1,
         "AccessKeyId": "AKIAEXAMPLE",
         "SecretAccessKey": "s3cr3t-value",
         "SessionToken": "token-value",
-        "Expiration": future(),
+        "Expiration": expires_in(lifetime),
+        **fields,
     }
-    data.update(overrides)
-    return json.dumps(data)
+    return answer(json.dumps({k: v for k, v in data.items() if v is not None}))
 
 
-def aws_result(stdout="", stderr="", returncode=0):
-    """What `aws` printed, as the bytes run_aws hands back; text is UTF-8."""
-    return subprocess.CompletedProcess(
-        [],
-        returncode,
-        stdout=stdout.encode() if isinstance(stdout, str) else stdout,
-        stderr=stderr.encode() if isinstance(stderr, str) else stderr,
-    )
+def failure(err, out="", code=255):
+    return answer(out, err, code)
 
 
-def broker_argv(sock, ctl, watch_pid=None):
-    return [
-        sys.executable,
-        BROKER_PATH,
-        *["--socket", sock, "--control-socket", ctl],
-        *["--watch-pid", str(watch_pid or os.getpid()), "--allow", "dev"],
-        *["--log", broker_log_path(sock)],
-    ]
-
-
-def broker_log_path(sock):
-    return os.path.join(os.path.dirname(sock), "broker.log")
-
-
-class TestProfileNamePattern(unittest.TestCase):
-    def test_accepts_ordinary_names(self):
-        for name in ["dev", "A", "0", "prod-eu_1.2", "a.b"]:
-            with self.subTest(name=name):
-                self.assertTrue(broker.PROFILE_NAME_RE.fullmatch(name))
-
-    def test_rejects_hostile_names(self):
-        for name in [
-            "",
-            "-x",
-            "--profile",
-            ".hidden",
-            "_x",
-            "a b",
-            "a\n",
-            "\na",
-            "a/b",
-            "a/../b",
-            "..",
-            "a;b",
-            "lizardé",
-        ]:
-            with self.subTest(name=name):
-                self.assertIsNone(broker.PROFILE_NAME_RE.fullmatch(name))
-
-
-class TestCredsProfile(unittest.TestCase):
-    def test_the_profile_is_whatever_follows_the_creds_prefix(self):
-        for path, profile in [
-            ("/creds/dev", "dev"),
-            ("/creds/", ""),
-            ("/creds/a/b?x=1", "a/b?x=1"),
-        ]:
-            with self.subTest(path=path):
-                self.assertEqual(broker.creds_profile(path), profile)
-
-    def test_any_other_path_names_no_profile(self):
-        for path in ["/health", "/creds", "/credsdev", "", "creds/dev", "/x/creds/dev"]:
-            with self.subTest(path=path):
-                self.assertIsNone(broker.creds_profile(path))
-
-
-class TestSanitize(unittest.TestCase):
-    def test_every_control_character_but_tab_and_newline_becomes_a_question_mark(self):
-        controls = {*range(0x09), *range(0x0B, 0x20), *range(0x7F, 0xA0)}
-        for code in range(0x200):
-            char = chr(code)
-            expected = "?" if code in controls else char
-            with self.subTest(code=hex(code)):
-                self.assertEqual(broker.sanitize(char), expected)
-
-
-class TestParseArgs(unittest.TestCase):
-    def parse(self, *allow):
-        argv = ["aws-broker", "--socket", "/x", "--control-socket", "/y"]
-        argv += ["--watch-pid", "1", "--log", "/z", "--allow", *allow]
-        out = io.StringIO()
-        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
-            try:
-                return broker.parse_args(), out.getvalue()
-            except SystemExit as e:
-                return e, out.getvalue()
-
-    def test_valid_names_pass(self):
-        args, _ = self.parse("dev", "prod-1")
-        self.assertEqual(args.allow, ["dev", "prod-1"])
-
-    def test_invalid_name_fails_with_handshake_error_line(self):
-        for name in [".hidden", "_x", "a b", "a\nb", "a\n", ".."]:
-            with self.subTest(name=name):
-                exit_, out = self.parse("ok", name)
-                self.assertIsInstance(exit_, SystemExit)
-                self.assertEqual(exit_.code, 1)
-                self.assertTrue(out.startswith("ERROR=invalid profile name"))
-                self.assertEqual(out.count("\n"), 1)
-
-
-class TestParseExpiration(unittest.TestCase):
-    def test_every_shape_botocore_returns(self):
-        expected = datetime(2030, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
-        for text in [
-            "2030-01-02T03:04:05Z",
-            "2030-01-02T03:04:05+00:00",
-            "2030-01-02T03:04:05+0000",
-            "2030-01-02T03:04:05",
-            "2030-01-02T03:04:05.000Z",
-            "2030-01-02T03:04:05.0Z",
-            "2030-01-02T03:04:05.0000000009Z",
-            "2030-01-02T04:04:05+01:00",
-        ]:
-            with self.subTest(text=text):
-                self.assertEqual(broker.parse_expiration(text), expected)
-
-    def test_fraction_width_is_kept_not_rounded(self):
-        got = broker.parse_expiration("2030-01-02T03:04:05.5Z")
-        self.assertEqual(got.microsecond, 500000)
-
-    def test_long_fraction_is_truncated_to_microseconds(self):
-        got = broker.parse_expiration("2030-01-02T03:04:05.123456789Z")
-        self.assertEqual(got.microsecond, 123456)
-
-    def test_naive_timestamp_is_utc(self):
-        self.assertEqual(
-            broker.parse_expiration("2030-01-02T03:04:05").utcoffset(), timedelta(0)
-        )
-
-    def test_garbage_raises_value_error(self):
-        for text in [
-            "",
-            "tomorrow",
-            "2030-01-02",
-            "2030-01-02T03:04:05ZZ",
-            "9999-99-99T99:99:99Z",
-        ]:
-            with self.subTest(text=text):
-                with self.assertRaises(ValueError):
-                    broker.parse_expiration(text)
-
-
-class TestExportCredentials(unittest.TestCase):
-    def run_export(self, result):
-        with mock.patch.object(broker, "run_aws", return_value=result):
-            return broker.export_credentials("dev")
-
-    def test_good_output_returns_the_four_fields(self):
-        creds, err = self.run_export(aws_result(process_json()))
-        self.assertIsNone(err)
-        self.assertEqual(
-            sorted(creds),
-            ["AccessKeyId", "Expiration", "SecretAccessKey", "SessionToken"],
-        )
-
-    def test_expiration_is_served_as_utc_with_a_zone_whatever_the_cli_returned(self):
-        for text in [
-            "2099-01-01T00:00:00",
-            "2099-01-01T00:00:00Z",
-            "2099-01-01T00:00:00+00:00",
-            "2099-01-01T00:00:00.123456789Z",
-            "2099-01-01T01:00:00+01:00",
-            "2098-12-31T19:00:00-0500",
-        ]:
-            with self.subTest(text=text):
-                creds, err = self.run_export(aws_result(process_json(Expiration=text)))
-                self.assertIsNone(err)
-                self.assertEqual(creds["Expiration"], "2099-01-01T00:00:00Z")
-
-    def test_a_hung_cli_is_killed_after_the_mint_timeout_and_the_message_says_so(self):
-        timed_out = subprocess.TimeoutExpired("aws", 7)
-        with mock.patch.object(broker, "MINT_TIMEOUT_SECONDS", 7):
-            with mock.patch.object(broker, "run_aws", side_effect=timed_out):
-                creds, err = broker.export_credentials("dev")
-        self.assertIsNone(creds)
-        self.assertIn("timed out after 7s", err.text)
-
-    def test_the_cli_never_gets_the_brokers_stdin(self):
-        with tempfile.TemporaryDirectory() as bindir:
-            fake = Path(bindir, "aws")
-            fake.write_text(
-                f"#!{sys.executable}\n"
-                "import json, os\n"
-                "devnull = os.path.samestat(os.fstat(0), os.stat(os.devnull))\n"
-                "print(json.dumps({'AccessKeyId': 'a', 'SecretAccessKey': 's',\n"
-                "  'SessionToken': 'devnull' if devnull else 'inherited',\n"
-                "  'Expiration': '2099-01-01T00:00:00Z'}))\n"
-            )
-            fake.chmod(0o755)
-            with mock.patch.dict(os.environ, {"PATH": bindir}):
-                creds, err = broker.export_credentials("dev")
-        self.assertIsNone(err)
-        self.assertEqual(creds["SessionToken"], "devnull")
-
-    def test_malformed_fields_become_errors_not_exceptions(self):
-        for override in [
-            {"Expiration": None},
-            {"Expiration": 12345},
-            {"Expiration": ""},
-            {"Expiration": "soon"},
-            {"AccessKeyId": ""},
-            {"AccessKeyId": None},
-            {"SecretAccessKey": 7},
-            {"SessionToken": ""},
-        ]:
-            with self.subTest(override=override):
-                creds, err = self.run_export(aws_result(process_json(**override)))
-                self.assertIsNone(creds)
-                self.assertTrue(err)
-
-    def test_missing_field_is_an_error(self):
-        data = json.loads(process_json())
-        del data["AccessKeyId"]
-        creds, err = self.run_export(aws_result(json.dumps(data)))
-        self.assertIsNone(creds)
-        self.assertIn("AccessKeyId", err.text)
-
-    def test_long_lived_keys_are_refused(self):
-        data = json.loads(process_json())
-        del data["SessionToken"]
-        creds, err = self.run_export(aws_result(json.dumps(data)))
-        self.assertIsNone(creds)
-        self.assertIn("long-lived", err.text)
-
-    def test_non_object_json_is_an_error(self):
-        for text in ["[]", "null", '"x"', "3", "not json", ""]:
-            with self.subTest(text=text):
-                creds, err = self.run_export(aws_result(text))
-                self.assertIsNone(creds)
-                self.assertTrue(err)
-
-    def test_error_text_never_carries_secret_values(self):
-        for name, result in [
-            ("unusable expiration", aws_result(process_json(Expiration="soon"))),
-            (
-                "a failure that printed the credentials",
-                aws_result(process_json(), returncode=1),
-            ),
-            (
-                "a failure with stderr and the credentials",
-                aws_result(process_json(), stderr="warning: x", returncode=1),
-            ),
-        ]:
-            with self.subTest(name):
-                creds, err = self.run_export(result)
-                self.assertIsNone(creds)
-                for secret in ["s3cr3t-value", "token-value", "AKIAEXAMPLE"]:
-                    self.assertNotIn(secret, err.text)
-
-    def test_a_failure_without_stderr_says_how_much_stdout_there_was(self):
-        _, err = self.run_export(aws_result("12345", returncode=1))
-        self.assertIn("exit 1", err.text)
-        self.assertIn("5 bytes of stdout", err.text)
-        self.assertNotIn("12345", err.text)
-
-
-# A stand-in for `aws` that hangs, with a grandchild that holds the FIFO named
-# by $MINT_FIFO open: a reader of the FIFO sees EOF only once the grandchild
-# is dead.
-HUNG_AWS_WITH_GRANDCHILD = """#!/bin/sh
-sh -c 'exec 3>"$MINT_FIFO"; echo started >&3; exec sleep 600' &
-exec sleep 600
-"""
-
-
-class MintGrandchild(unittest.TestCase):
-    """A fake aws on PATH whose grandchild reports through a FIFO."""
-
+class BrokerCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, self.tmp)
-        fake = Path(self.tmp, "aws")
-        fake.write_text(HUNG_AWS_WITH_GRANDCHILD)
-        fake.chmod(0o755)
-        self.fifo = os.path.join(self.tmp, "fifo")
-        os.mkfifo(self.fifo)
-        self.env = {"PATH": self.tmp + ":" + os.environ["PATH"], "MINT_FIFO": self.fifo}
+        self.root = tempfile.mkdtemp(prefix="awsb", dir="/tmp")
+        self.addCleanup(shutil.rmtree, self.root)
+        self.dir = os.path.join(self.root, "d")
+        self.bin = os.path.join(self.root, "bin")
+        os.mkdir(self.dir)
+        os.mkdir(self.bin)
+        self.sock = os.path.join(self.dir, "guest.sock")
+        self.lock = os.path.join(self.dir, "broker.lock")
+        self.log = os.path.join(self.dir, "broker.log")
+        self.env = {**os.environ, "PATH": self.bin + ":" + os.environ["PATH"]}
+        self.fake_aws(FAKE_AWS)
+        self.answers(credentials())
 
-    def grandchild_started(self):
-        """Block until the grandchild opened the FIFO; keep the read end."""
-        self.reader = os.open(self.fifo, os.O_RDONLY)
-        self.addCleanup(os.close, self.reader)
-        self.assertEqual(os.read(self.reader, 8), b"started\n")
+    def fake_aws(self, script):
+        path = Path(self.bin, "aws")
+        path.write_text(script)
+        path.chmod(0o755)
 
-    def assert_grandchild_dead(self):
-        ready, _, _ = select.select([self.reader], [], [], 10)
-        self.assertEqual(ready, [self.reader], "the grandchild still holds the FIFO")
-        self.assertEqual(os.read(self.reader, 8), b"")
+    def answers(self, *answers):
+        Path(self.bin, "answers").write_text(json.dumps(answers))
 
+    def mints(self):
+        """The profiles `aws` was run for, in order."""
+        calls = Path(self.bin, "calls")
+        lines = calls.read_text().splitlines() if calls.exists() else []
+        return [json.loads(line)[3] for line in lines]
 
-class TestMintTimeoutEndsTheWholeProcessGroup(MintGrandchild):
-    def test_the_grandchild_of_a_timed_out_mint_is_dead_too(self):
-        real_communicate = subprocess.Popen.communicate
+    def argv(self, allow, watch_pid, settings=None, prelude=""):
+        command = [BROKER]
+        if settings or prelude:
+            command = ["-c", LAUNCH, json.dumps(settings or {}), prelude, BROKER]
+        command += ["--dir", self.dir, "--watch-pid", str(watch_pid)]
+        return [sys.executable, *command, "--allow", *allow]
 
-        def communicate_once_the_grandchild_runs(proc, *args, **kwargs):
-            # The clock is consulted only after the grandchild reported in, so
-            # no wait for it is raced against the mint timeout.
-            self.grandchild_started()
-            return real_communicate(proc, *args, **{**kwargs, "timeout": 0})
-
-        with mock.patch.dict(os.environ, self.env):
-            with mock.patch.object(
-                subprocess.Popen, "communicate", communicate_once_the_grandchild_runs
-            ):
-                creds, err = broker.export_credentials("dev")
-        self.assertIsNone(creds)
-        self.assertIn("timed out", err.text)
-        self.assert_grandchild_dead()
-        self.assertIsNone(broker.mint_in_flight)
-
-
-class TestMintOutputThatIsNotUtf8(unittest.TestCase):
-    def test_a_failure_with_non_utf8_output_is_an_error_not_an_exception(self):
-        with mock.patch.object(
-            broker,
-            "run_aws",
-            return_value=aws_result(returncode=255, stderr=b"bad \xff\xfe byte"),
-        ):
-            creds, err = broker.export_credentials("dev")
-        self.assertIsNone(creds)
-        self.assertIn("bad �� byte", err.text)
-
-    def test_a_success_with_non_utf8_output_is_an_error_not_an_exception(self):
-        with mock.patch.object(broker, "run_aws", return_value=aws_result(b"\xff\xfe")):
-            creds, err = broker.export_credentials("dev")
-        self.assertIsNone(creds)
-        self.assertIn("unparseable", err.text)
-
-    def test_the_remint_throttle_still_counts_a_mint_that_printed_non_utf8(self):
-        cache = broker.ProfileCache("dev")
-        with (
-            mock.patch.object(broker, "log"),
-            mock.patch.object(broker, "MIN_REMINT_INTERVAL_SECONDS", 3600.0),
-            mock.patch.object(
-                broker,
-                "run_aws",
-                return_value=aws_result(returncode=255, stderr=b"\xff"),
-            ) as run,
-        ):
-            self.assertIsNone(cache.get())
-            self.assertIsNone(cache.get())
-        self.assertEqual(run.call_count, 1)
-
-
-class SocketDirCase(unittest.TestCase):
-    def setUp(self):
-        self.dir = tempfile.mkdtemp(prefix="awsb")
-        self.addCleanup(self.rmtree)
-        self.sock = os.path.join(self.dir, "s.sock")
-        self.ctl = os.path.join(self.dir, "c.sock")
-
-    def rmtree(self):
-        for name in os.listdir(self.dir):
-            os.unlink(os.path.join(self.dir, name))
-        os.rmdir(self.dir)
-
-    def fails(self, fn, *args):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            with self.assertRaises(SystemExit) as ctx:
-                fn(*args)
-        self.assertEqual(ctx.exception.code, 1)
-        self.assertTrue(out.getvalue().startswith("ERROR="))
-        return out.getvalue()
-
-    def spawn_broker(self, argv, **popen_kwargs):
-        """A broker process whose pipes and life end with the test."""
-        child = subprocess.Popen(
-            argv,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            **popen_kwargs,
-        )
-        self.addCleanup(child.stderr.close)
-        self.addCleanup(child.stdout.close)
-        self.addCleanup(child.wait)
-        self.addCleanup(child.kill)
-        return child
-
-    def script_argv(self, script):
-        """Run `script` (LOAD_BROKER ... RUN_BROKER) on this test's sockets."""
-        return [
-            *[sys.executable, "-c", script, BROKER_PATH, self.sock],
-            *[str(os.getpid()), broker_log_path(self.sock)],
-        ]
-
-    def start_broker(self, **popen_kwargs):
-        """A broker on this test's sockets, running and READY."""
-        child = self.spawn_broker(broker_argv(self.sock, self.ctl), **popen_kwargs)
-        self.assertEqual(child.stdout.readline(), "READY\n", child.stderr)
-        return child
-
-
-class TestReclaimSocketPath(SocketDirCase):
-    def test_missing_path_is_fine(self):
-        broker.reclaim_socket_path(self.sock)
-
-    def test_refuses_a_regular_file_and_leaves_it(self):
-        Path(self.sock).write_text("precious")
-        out = self.fails(broker.reclaim_socket_path, self.sock)
-        self.assertIn("not a socket", out)
-        self.assertEqual(Path(self.sock).read_text(), "precious")
-
-    def test_refuses_a_symlink_and_leaves_it(self):
-        target = os.path.join(self.dir, "target")
-        Path(target).write_text("precious")
-        os.symlink(target, self.sock)
-        out = self.fails(broker.reclaim_socket_path, self.sock)
-        self.assertIn("not a socket", out)
-        self.assertTrue(os.path.islink(self.sock))
-        self.assertEqual(Path(target).read_text(), "precious")
-
-    def test_refuses_a_symlink_to_a_live_socket(self):
-        real = os.path.join(self.dir, "real.sock")
-        server, _ = broker.bind_guest_server(real, {}, 1)
-        self.addCleanup(server.server_close)
-        os.symlink(real, self.sock)
-        out = self.fails(broker.reclaim_socket_path, self.sock)
-        self.assertIn("not a socket", out)
-        self.assertTrue(os.path.islink(self.sock))
-
-    def test_removes_a_stale_socket(self):
-        server, _ = broker.bind_guest_server(self.sock, {}, 1)
-        server.server_close()  # closed but the file remains: stale
-        self.assertTrue(os.path.exists(self.sock))
-        broker.reclaim_socket_path(self.sock)
-        self.assertFalse(os.path.exists(self.sock))
-
-    def test_refuses_a_live_socket(self):
-        server, _ = broker.bind_guest_server(self.sock, {}, 1)
-        self.addCleanup(server.server_close)
-        self.fails(broker.reclaim_socket_path, self.sock)
-        self.assertTrue(os.path.exists(self.sock))
-
-
-class TestUnlinkIfSameIdentity(SocketDirCase):
-    def test_removes_the_file_with_that_identity(self):
-        server, identity = broker.bind_guest_server(self.sock, {}, 1)
-        server.server_close()
-        broker.unlink_if_same_identity(self.sock, identity)
-        self.assertFalse(os.path.lexists(self.sock))
-
-    def test_leaves_a_newer_file_alone(self):
-        server, identity = broker.bind_guest_server(self.sock, {}, 1)
-        server.server_close()
-        # Made while the old socket still exists, then renamed over it: Linux
-        # hands a freed inode number straight to the next file, which would
-        # give the newer file the old identity. (The broker runs on APFS,
-        # which does not reuse inode numbers.)
-        newer = os.path.join(self.dir, "newer")
-        Path(newer).write_text("newer broker")
-        os.rename(newer, self.sock)
-        with mock.patch.object(broker, "log") as log:
-            broker.unlink_if_same_identity(self.sock, identity)
-        self.assertTrue(os.path.exists(self.sock))
-        self.assertIn("not the socket this broker bound", log.call_args.args[0])
-
-    def test_a_path_that_cannot_be_inspected_is_logged_not_ignored(self):
-        server, identity = broker.bind_guest_server(self.sock, {}, 1)
-        server.server_close()
-        with mock.patch.object(broker.os, "lstat", side_effect=PermissionError("no")):
-            with mock.patch.object(broker, "log") as log:
-                broker.unlink_if_same_identity(self.sock, identity)
-        self.assertIn("cannot stat", log.call_args.args[0])
-        self.assertIn("no", log.call_args.args[0])
-        self.assertTrue(os.path.lexists(self.sock))
-
-    def test_a_failing_unlink_is_logged_not_ignored(self):
-        server, identity = broker.bind_guest_server(self.sock, {}, 1)
-        server.server_close()
-        with mock.patch.object(broker.os, "unlink", side_effect=PermissionError("no")):
-            with mock.patch.object(broker, "log") as log:
-                broker.unlink_if_same_identity(self.sock, identity)
-        self.assertIn("cannot remove", log.call_args.args[0])
-        self.assertIn("no", log.call_args.args[0])
-
-    def test_does_not_follow_a_symlink_to_the_identity(self):
-        real = os.path.join(self.dir, "real.sock")
-        server, identity = broker.bind_guest_server(real, {}, 1)
-        server.server_close()
-        os.symlink(real, self.sock)
-        with mock.patch.object(broker, "log") as log:
-            broker.unlink_if_same_identity(self.sock, identity)
-        self.assertIn("not the socket this broker bound", log.call_args.args[0])
-        self.assertTrue(os.path.islink(self.sock))
-        self.assertTrue(os.path.exists(real))
-
-
-class WaitingChild(unittest.TestCase):
-    """A child process that lives until its stdin closes."""
-
-    def setUp(self):
-        self.child = subprocess.Popen(
-            [sys.executable, "-c", "import sys; sys.stdin.read()"],
-            stdin=subprocess.PIPE,
-        )
-        self.addCleanup(self.child.wait)
-        self.addCleanup(self.child.stdin.close)
-
-
-@unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-class TestPidWatch(WaitingChild):
-    def test_the_wait_blocks_while_the_process_runs_and_returns_when_it_exits(self):
-        wait = broker.register_pid_watch_event(self.child.pid)
-        self.assertFalse(wait(0), "the wait reported an exit while the process ran")
-        returned = threading.Event()
-
-        def block_until_exit():
-            wait()
-            returned.set()
-
-        threading.Thread(target=block_until_exit, daemon=True).start()
-        self.child.stdin.close()
-        self.assertTrue(returned.wait(30), "the wait never saw the process exit")
-
-    def test_a_pid_that_is_gone_refuses_to_register(self):
-        self.child.stdin.close()
-        self.child.wait()
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            with self.assertRaises(SystemExit):
-                broker.register_pid_watch_event(self.child.pid)
-        self.assertIn("is not running", out.getvalue())
-
-
-class TestNoPidWatchMechanism(unittest.TestCase):
-    """A Python with neither kqueue nor pidfd_open (uv's 3.9 build)."""
-
-    def setUp(self):
-        for module in (common.select, common.os):
-            patch = mock.patch.object(common, module.__name__, types.SimpleNamespace())
-            patch.start()
-            self.addCleanup(patch.stop)
-
-    def test_pid_exit_watch_says_what_is_missing(self):
-        with self.assertRaisesRegex(OSError, "neither select.kqueue nor os.pidfd_open"):
-            common.pid_exit_watch(1)
-
-    def test_the_broker_refuses_to_start_with_that_message(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            with self.assertRaises(SystemExit):
-                broker.register_pid_watch_event(1)
-        self.assertRegex(
-            out.getvalue(), r"^ERROR=registration of a watch on pid 1 failed: .*neither"
-        )
-
-
-class Exited(Exception):
-    """Stands in for os._exit, which would end the test run."""
-
-
-class TestWatchedPidExit(unittest.TestCase):
-    def run_wait(self, wait_for_exit, status):
-        with (
-            mock.patch.object(broker, "log") as log,
-            mock.patch.object(broker.os, "_exit", side_effect=Exited) as exit_,
-        ):
-            with self.assertRaises(Exited):
-                gone = broker.BoundSocket("/no/such/socket", (0, 0))
-                broker.wait_for_pid_exit(7, [gone], wait_for_exit)
-        exit_.assert_called_once_with(status)
-        return "\n".join(str(call.args[0]) for call in log.call_args_list)
-
-    def test_an_exit_is_logged_and_shuts_the_broker_down(self):
-        self.assertIn("watched pid 7 exited", self.run_wait(lambda: None, 0))
-
-    def test_a_failing_wait_is_logged_as_a_failure_and_exits_non_zero(self):
-        def broken():
-            raise OSError("kevent exploded")
-
-        logged = self.run_wait(broken, 1)
-        self.assertIn("waiting for pid 7 failed: kevent exploded", logged)
-        self.assertNotIn("exited", logged)
-
-
-class TestMain(SocketDirCase):
-    def test_a_watch_that_cannot_be_set_up_leaves_no_socket_behind(self):
-        argv = ["aws-broker", "--socket", self.sock, "--control-socket", self.ctl]
-        argv += ["--watch-pid", str(os.getpid()), "--log", broker_log_path(self.sock)]
-        out = io.StringIO()
-        with mock.patch.object(sys, "argv", [*argv, "--allow", "dev"]):
-            with mock.patch.object(broker, "pid_exit_watch", side_effect=OSError("no")):
-                with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
-                    broker.main()
-        self.assertIn("ERROR=registration of a watch", out.getvalue())
-        self.assertFalse(os.path.lexists(self.sock))
-
-    @unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-    def test_a_watched_pid_that_is_not_running_is_a_handshake_error(self):
-        gone = subprocess.Popen([sys.executable, "-c", ""])
-        gone.wait()
-        argv = ["aws-broker", "--socket", self.sock, "--control-socket", self.ctl]
-        argv += ["--watch-pid", str(gone.pid), "--allow", "dev"]
-        argv += ["--log", broker_log_path(self.sock)]
-        out = io.StringIO()
-        with mock.patch.object(sys, "argv", argv):
-            with contextlib.redirect_stdout(out), self.assertRaises(SystemExit):
-                broker.main()
-        self.assertEqual(
-            out.getvalue(), f"ERROR=watched pid {gone.pid} is not running\n"
-        )
-        self.assertFalse(os.path.lexists(self.sock))
-        self.assertFalse(os.path.lexists(self.ctl))
-
-    @unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-    def test_a_socket_lock_that_cannot_be_taken_is_a_handshake_error(self):
-        os.mkdir(self.sock + ".lock")
-        self.addCleanup(os.rmdir, self.sock + ".lock")
+    def run_broker(self, *allow, watch_pid=None, **how):
+        """Start a broker; the call returns once it serves or has refused. A broker
+        that keeps a pipe of its caller open fails here by the timeout."""
         done = subprocess.run(
-            broker_argv(self.sock, self.ctl), capture_output=True, text=True, timeout=30
-        )
-        self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertTrue(done.stdout.startswith("ERROR=cannot lock"), done.stdout)
-        self.assertFalse(os.path.lexists(self.sock))
-
-
-@unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-class TestSigterm(SocketDirCase):
-    def test_sigterm_removes_both_sockets_and_exits_cleanly(self):
-        child = self.start_broker()
-        self.assertTrue(os.path.exists(self.sock))
-        self.assertTrue(os.path.exists(self.ctl))
-        child.terminate()
-        self.assertEqual(child.wait(30), 0, child.stderr.read())
-        self.assertFalse(os.path.lexists(self.sock))
-        self.assertFalse(os.path.lexists(self.ctl))
-
-
-@unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-class TestSecondBroker(SocketDirCase):
-    def test_a_second_broker_on_a_live_socket_fails_and_leaves_the_first_serving(
-        self,
-    ):
-        first = self.start_broker()
-        done = subprocess.run(
-            broker_argv(self.sock, self.ctl), capture_output=True, text=True, timeout=30
-        )
-        self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertEqual(
-            done.stdout, "ERROR=another aws-broker is already serving %s\n" % self.sock
-        )
-        self.assertIsNone(first.poll())
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-            probe.connect(self.sock)
-
-
-@unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-class TestStoppedBrokerEndsItsMints(MintGrandchild, SocketDirCase):
-    def setUp(self):
-        MintGrandchild.setUp(self)
-        SocketDirCase.setUp(self)
-
-    def test_sigterm_ends_a_mint_in_flight_and_its_grandchild(self):
-        child = self.start_broker(env={**os.environ, **self.env})
-        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.addCleanup(client.close)
-        client.connect(self.sock)
-        client.sendall(b"GET /creds/dev HTTP/1.0\r\n\r\n")
-        self.grandchild_started()
-        child.terminate()
-        self.assertEqual(child.wait(30), 0, child.stderr.read())
-        self.assert_grandchild_dead()
-
-
-# The broker file loaded as a module, a patch of it, then main(). A script's
-# arguments: the broker file, the guest socket, the watched pid, the log.
-LOAD_BROKER = """
-import importlib.machinery, importlib.util, os, signal, sys
-loader = importlib.machinery.SourceFileLoader("aws_broker", sys.argv[1])
-broker = importlib.util.module_from_spec(importlib.util.spec_from_loader("aws_broker", loader))
-loader.exec_module(broker)
-"""
-RUN_BROKER = """
-sys.argv = ["aws-broker", "--socket", sys.argv[2], "--control-socket", sys.argv[2] + ".ctl",
-            "--watch-pid", sys.argv[3], "--allow", "dev", "--log", sys.argv[4]]
-broker.main()
-"""
-
-# SIGTERM lands right after the bind.
-SIGTERM_AFTER_BIND_SCRIPT = (
-    LOAD_BROKER
-    + """
-real_bind = broker.bind_servers
-
-def bind_then_sigterm(*args, **kwargs):
-    bound = real_bind(*args, **kwargs)
-    os.kill(os.getpid(), signal.SIGTERM)  # lands between the bind and main()'s next line
-    return bound
-
-broker.bind_servers = bind_then_sigterm
-"""
-    + RUN_BROKER
-)
-
-# SIGTERM lands inside the log's write, on the thread that holds its lock.
-SIGTERM_IN_LOG_WRITE_SCRIPT = (
-    LOAD_BROKER
-    + """
-real_fstat, fired = os.fstat, []
-
-def fstat_then_sigterm(fd):
-    if fd == 2 and not fired:  # CappedLog.write, under its lock
-        fired.append(True)
-        os.kill(os.getpid(), signal.SIGTERM)
-    return real_fstat(fd)
-
-os.fstat = fstat_then_sigterm
-"""
-    + RUN_BROKER
-)
-
-# Stops between the reclaim and the bind until stdin says go.
-PAUSE_SCRIPT = (
-    LOAD_BROKER
-    + """
-real_bind = broker.bind_servers
-
-def bind_after_go(*args, **kwargs):
-    print("IN_WINDOW", flush=True)
-    sys.stdin.readline()
-    return real_bind(*args, **kwargs)
-
-broker.bind_servers = bind_after_go
-"""
-    + RUN_BROKER
-)
-
-# Says when it is about to take the socket lock and when it starts to reclaim
-# the socket, so a test can order it against another broker.
-ANNOUNCE_SCRIPT = (
-    LOAD_BROKER
-    + """
-real_lock, real_reclaim = broker.held_flock, broker.reclaim_socket_path
-
-def announce_lock(path, wait):
-    print("ATTEMPT", flush=True)
-    return real_lock(path, wait)
-
-def announce_reclaim(path):
-    print("RECLAIMING", flush=True)
-    return real_reclaim(path)
-
-broker.held_flock = announce_lock
-broker.reclaim_socket_path = announce_reclaim
-"""
-    + RUN_BROKER
-)
-
-
-@unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-class TestSigtermDuringBind(SocketDirCase):
-    def test_a_sigterm_right_after_the_bind_still_removes_the_socket(self):
-        done = subprocess.run(
-            self.script_argv(SIGTERM_AFTER_BIND_SCRIPT),
+            self.argv(allow or ["dev"], watch_pid or os.getpid(), **how),
+            env=self.env,
+            # A pipe, so that the broker's own stdin is not /dev/null already.
+            input="",
             capture_output=True,
             text=True,
             timeout=30,
         )
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertFalse(os.path.lexists(self.sock))
-        with open(broker_log_path(self.sock)) as log:
-            self.assertIn("SIGTERM; shutting down", log.read())
+        if done.returncode == 0:
+            self.addCleanup(self.stop, self.written()["pid"])
+        return done
 
+    def start(self, *allow, **how):
+        done = self.run_broker(*allow, **how)
+        self.assertEqual((done.returncode, done.stdout, done.stderr), (0, "", ""))
+        return self.written()["pid"]
 
-@unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-class TestSigtermDuringALogWrite(SocketDirCase):
-    def test_a_sigterm_inside_the_log_write_still_ends_the_broker(self):
-        child = self.spawn_broker(self.script_argv(SIGTERM_IN_LOG_WRITE_SCRIPT))
-        self.assertEqual(child.stdout.readline(), "READY\n", child.stderr)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
-            c.connect(self.sock)
-            c.sendall(b"GET /health HTTP/1.0\r\n\r\n")  # its log line takes the lock
-        # A handler that logged would wait for the lock its own thread holds.
-        self.assertEqual(child.wait(30), 0)
-        self.assertFalse(os.path.lexists(self.sock))
-        self.assertFalse(os.path.lexists(self.ctl))
+    def refused(self, fact, *allow, **how):
+        done = self.run_broker(*allow, **how)
+        self.assertEqual((done.returncode, done.stdout), (1, ""), done.stderr)
+        self.assertEqual(done.stderr.count("\n"), 1, done.stderr)
+        self.assertIn(fact, done.stderr)
 
+    def written(self):
+        with open(self.lock) as handle:
+            return json.load(handle)
 
-@unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-class TestSocketLock(SocketDirCase):
-    # reclaim (probe, then unlink) and bind are two steps; a second broker
-    # between them could unlink the first one's fresh socket. The lock makes
-    # the pair one step.
-    def lock_is_held(self):
-        fd = os.open(self.sock + ".lock", os.O_RDWR)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-        finally:
-            os.close(fd)  # drops the lock when this probe got it
+    def locked(self):
+        with open(self.lock, "rb") as handle:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
         return False
 
-    def test_the_lock_is_held_from_reclaim_through_bind_and_free_after(self):
-        child = self.spawn_broker(self.script_argv(PAUSE_SCRIPT), stdin=subprocess.PIPE)
-        self.addCleanup(child.stdin.close)
-        self.assertEqual(child.stdout.readline(), "IN_WINDOW\n")
-        self.assertTrue(self.lock_is_held())
-        child.stdin.write("go\n")
-        child.stdin.flush()
-        self.assertEqual(child.stdout.readline(), "READY\n")
-        self.assertFalse(self.lock_is_held())
-
-    def test_a_second_broker_cannot_reclaim_the_socket_the_first_is_about_to_bind(
-        self,
-    ):
-        first = self.spawn_broker(self.script_argv(PAUSE_SCRIPT), stdin=subprocess.PIPE)
-        self.addCleanup(first.stdin.close)
-        self.assertEqual(first.stdout.readline(), "IN_WINDOW\n")
-        # The first holds the lock between its reclaim and its bind, with no
-        # socket on disk yet. Without the lock the second would reclaim nothing,
-        # bind first, and make the first fail; with it, the second waits.
-        second = self.spawn_broker(self.script_argv(ANNOUNCE_SCRIPT))
-        self.assertEqual(second.stdout.readline(), "ATTEMPT\n")
-        first.stdin.write("go\n")
-        first.stdin.flush()
-        self.assertEqual(first.stdout.readline(), "READY\n")
-        self.assertEqual(second.stdout.readline(), "RECLAIMING\n")
-        self.assertEqual(
-            second.stdout.readline(),
-            "ERROR=another aws-broker is already serving %s\n" % self.sock,
+    def wait_for_exit(self):
+        """Block until the broker let go of its lock."""
+        handle = os.open(self.lock, os.O_RDONLY)
+        waiter = threading.Thread(
+            target=fcntl.flock, args=(handle, fcntl.LOCK_EX), daemon=True
         )
-        self.assertEqual(second.wait(30), 1)
+        waiter.start()
+        waiter.join(30)
+        # Not closed on failure: macOS blocks a close until the flock returns.
+        self.assertFalse(waiter.is_alive(), "the broker did not exit")
+        os.close(handle)
 
+    def stop(self, pid):
+        if os.path.exists(self.lock) and self.locked():
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGTERM)
+            self.wait_for_exit()
 
-class TestBindServer(SocketDirCase):
-    def test_socket_is_mode_0600_and_umask_is_restored(self):
-        before = os.umask(0o022)
-        try:
-            server, identity = broker.bind_guest_server(self.sock, {}, 1)
-            self.addCleanup(server.server_close)
-            self.assertEqual(os.umask(0o022), 0o022)
-        finally:
-            os.umask(before)
-        st = os.lstat(self.sock)
-        self.assertTrue(stat.S_ISSOCK(st.st_mode))
-        self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
-        self.assertEqual(identity, (st.st_dev, st.st_ino))
+    def logged(self):
+        with open(self.log, errors="replace") as handle:
+            return handle.read()
 
-    def test_bind_failure_is_a_handshake_error(self):
-        missing = os.path.join(self.dir, "no-such-dir", "s.sock")
-        out = self.fails(broker.bind_server, missing, broker.HealthHandler)
-        self.assertIn("cannot bind", out)
+    def connect(self):
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(client.close)
+        client.settimeout(10)
+        client.connect(self.sock)
+        return client
 
-
-class ServedBroker(SocketDirCase):
-    allow = ("dev", "prod")
-    min_remint_interval = 0.0
-
-    def setUp(self):
-        super().setUp()
-        for name, value in [
-            ("log", mock.Mock()),
-            ("MIN_REMINT_INTERVAL_SECONDS", self.min_remint_interval),
-        ]:
-            patch = mock.patch.object(broker, name, value)
-            patch.start()
-            self.addCleanup(patch.stop)
-        self.log = broker.log
-        self.caches = {p: broker.ProfileCache(p) for p in self.allow}
-        self.serve(broker.bind_guest_server(self.sock, self.caches, 4242)[0])
-
-    def serve(self, server):
-        """Serve on a thread until the test ends."""
-        thread = threading.Thread(
-            target=server.serve_forever,
-            kwargs={"poll_interval": 0.01},
-            daemon=True,
-        )
-        thread.start()
-        self.addCleanup(self.stop, server, thread)
-
-    def stop(self, server, thread):
-        server.shutdown()
-        thread.join()
-        server.server_close()
-
-    def exchange(self, request, half_close=False, sock=None):
+    def exchange(self, request, half_close=False):
         """Send raw bytes, return everything the broker answers until it closes."""
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
-            c.settimeout(5)
-            c.connect(sock or self.sock)
-            try:
-                c.sendall(request)
+        raw = b""
+        with self.connect() as client:
+            # The broker may answer and hang up before it has read everything.
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                client.sendall(request)
                 if half_close:
-                    c.shutdown(socket.SHUT_WR)
-            except (BrokenPipeError, ConnectionResetError):
-                pass  # the broker answered and hung up before reading it all
-            raw = b""
-            try:
-                while chunk := c.recv(4096):
+                    client.shutdown(socket.SHUT_WR)
+            with contextlib.suppress(ConnectionResetError):
+                while chunk := client.recv(4096):
                     raw += chunk
-            except ConnectionResetError:
-                pass  # the broker closed with part of the request unread
         return raw
 
-    def get(self, path, sock=None):
-        raw = self.exchange(f"GET {path} HTTP/1.0\r\n\r\n".encode(), sock=sock)
+    def get(self, path):
+        raw = self.exchange(f"GET {path} HTTP/1.0\r\n\r\n".encode())
         head, _, body = raw.partition(b"\r\n\r\n")
         return int(head.split()[1]), body.decode()
 
-    def logged(self):
-        return "\n".join(str(call.args[0]) for call in self.log.call_args_list)
-
-    def aws(self, *results):
-        """Mock the aws CLI: one result forever, or each result in turn. Returns
-        the mock, whose calls are the mints."""
-        if len(results) == 1:
-            patch = mock.patch.object(broker, "run_aws", return_value=results[0])
-        else:
-            patch = mock.patch.object(broker, "run_aws", side_effect=list(results))
-        run = patch.start()
-        self.addCleanup(patch.stop)
-        return run
-
-    def hung_mint(self):
-        """Mints block until the returned `release` is set; `in_mint` says one started."""
-        in_mint = threading.Event()
-        release = threading.Event()
-
-        def mint(*args, **kwargs):
-            in_mint.set()
-            self.assertTrue(release.wait(10))
-            return aws_result(process_json())
-
-        self.aws(aws_result(process_json())).side_effect = mint
-        self.addCleanup(release.set)
-        return in_mint, release
-
-    def served_token(self, profile="dev"):
+    def token(self, profile="dev"):
         """The SessionToken served for the profile, or the status when it is not 200."""
         status, body = self.get(f"/creds/{profile}")
         return json.loads(body)["SessionToken"] if status == 200 else status
 
 
-class TestServedRequests(ServedBroker):
-    def test_the_guests_health_says_the_broker_is_up_and_names_no_host_pid(self):
-        status, body = self.get("/health")
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {"ok": True})
-        self.assertNotIn(str(os.getpid()), body)
-        self.assertNotIn("4242", body)
+class TestStart(BrokerCase):
+    def test_only_a_profile_name_inside_the_pattern_is_accepted(self):
+        bad = ["", ".hidden", "_x", "a b", "a\n", "\na", "a/b", "..", "a;b", "é"]
+        for name in bad:
+            with self.subTest(name=name):
+                self.refused("invalid profile name", "ok", name)
+        self.assertEqual(os.listdir(self.dir), [])
+        names = ["dev", "A", "0", "prod-eu_1.2", "a.b"]
+        self.start(*names)
+        for name in names:
+            with self.subTest(name=name):
+                self.assertEqual(self.token(name), "token-value")
 
-    def test_the_server_header_names_no_python_version(self):
-        raw = self.exchange(b"GET /health HTTP/1.0\r\n\r\n")
+    def test_it_writes_who_it_is_keeps_its_files_private_and_runs_alone(self):
+        # The umask of a careless caller does not open the socket, lock or log.
+        pid = self.start("b", "a", prelude="import os; os.umask(0)")
+        self.assertEqual(
+            self.written(), {"pid": pid, "watch_pid": os.getpid(), "allow": ["a", "b"]}
+        )
+        self.assertTrue(self.locked())
+        self.assertNotEqual(os.getsid(pid), os.getsid(0))
+        for path in (self.sock, self.lock, self.log):
+            self.assertEqual(stat.S_IMODE(os.lstat(path).st_mode), 0o600, path)
+        self.refused("another aws-broker runs", "other")
+        self.assertEqual(self.written()["pid"], pid)
+        self.assertEqual(self.get("/health")[0], 200)
+
+    def test_a_killed_brokers_socket_and_lock_do_not_stop_the_next_start(self):
+        os.kill(self.start(), signal.SIGKILL)
+        self.wait_for_exit()
+        self.assertTrue(os.path.exists(self.sock))
+        self.start()
+        self.assertEqual(self.get("/health")[0], 200)
+
+    def test_anything_but_a_socket_at_the_socket_path_is_left_alone(self):
+        target = os.path.join(self.root, "target")
+        Path(target).write_text("precious")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(listener.close)
+        listener.bind(os.path.join(self.root, "live"))
+        for name, make in [
+            ("a file", lambda: Path(self.sock).write_text("precious")),
+            ("a link to a file", lambda: os.symlink(target, self.sock)),
+            ("a link to a socket", lambda: os.symlink(self.root + "/live", self.sock)),
+        ]:
+            with self.subTest(name):
+                make()
+                before = os.lstat(self.sock)
+                self.refused("is not a socket")
+                self.assertEqual(os.lstat(self.sock), before)
+                os.remove(self.sock)
+        self.assertEqual(Path(target).read_text(), "precious")
+
+    def test_what_stops_a_start_is_one_line_and_leaves_no_socket(self):
+        gone = subprocess.Popen([sys.executable, "-c", ""])
+        gone.wait()
+        unwatchable = (
+            "import os, select\nselect.__dict__.pop('kqueue', None)\n"
+            "os.__dict__.pop('pidfd_open', None)"
+        )
+        full = (
+            "import os\n"
+            "def ftruncate(*args): raise OSError('disk full')\n"
+            "os.ftruncate = ftruncate"
+        )
+        crash = (
+            "import os, select\n"
+            "def boom(*args): raise RuntimeError('lizard')\n"
+            "fork = os.fork\n"
+            "def fork_and_break():\n"
+            "    child = fork()\n"
+            "    if child == 0: select.kqueue = os.pidfd_open = boom\n"
+            "    return child\n"
+            "os.fork = fork_and_break"
+        )
+        for name, fact, how in [
+            ("a crash", self.log, {"prelude": crash}),
+            ("dead pid", f"watched pid {gone.pid} is not", {"watch_pid": gone.pid}),
+            ("no watch", "neither select.kqueue nor", {"prelude": unwatchable}),
+            ("lock not written", "disk full", {"prelude": full}),
+        ]:
+            with self.subTest(name):
+                self.refused(fact, **how)
+                self.assertFalse(os.path.lexists(self.sock))
+                self.assertFalse(self.locked())
+        os.remove(self.lock)
+        os.mkdir(self.lock)
+        self.refused("cannot lock")
+        os.rmdir(self.lock)
+        # Past the length a unix socket path may have.
+        self.dir = os.path.join(self.dir, "x" * 100)
+        os.mkdir(self.dir)
+        self.refused("cannot bind unix socket")
+
+
+class TestEnd(BrokerCase):
+    def recording_exits(self):
+        """A prelude that appends every os._exit status to a file, and the file."""
+        path = os.path.join(self.root, "exits")
+        return (
+            "import os\nreal = os._exit\n"
+            "def _exit(status):\n"
+            f"    with open({path!r}, 'a') as handle: handle.write(str(status))\n"
+            "    real(status)\n"
+            "os._exit = _exit\n"
+        ), Path(path)
+
+    def assert_gone(self, why, exits, status):
+        self.wait_for_exit()
+        self.assertFalse(os.path.lexists(self.sock))
+        self.assertIn(f"{why}; shutting down", self.logged())
+        # One is the parent that started it, which may still run when the broker ends.
+        self.assertEqual(sorted(exits.read_text()), sorted(f"0{status}"))
+
+    def test_sigterm_removes_the_socket_frees_the_lock_and_is_logged(self):
+        prelude, exits = self.recording_exits()
+        os.kill(self.start(prelude=prelude), signal.SIGTERM)
+        self.assert_gone("SIGTERM", exits, 0)
+        # The next broker appends to the log.
+        self.stop(self.start())
+        self.assertEqual(self.logged().count("SIGTERM; shutting down"), 2)
+
+    def test_the_watched_pids_exit_ends_it(self):
+        watched = subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.read()"],
+            stdin=subprocess.PIPE,
+        )
+        self.addCleanup(watched.wait)
+        self.addCleanup(watched.stdin.close)
+        prelude, exits = self.recording_exits()
+        self.start(watch_pid=watched.pid, prelude=prelude)
+        self.assertEqual(self.get("/health")[0], 200)
+        watched.stdin.close()
+        self.assert_gone(f"watched pid {watched.pid} exited", exits, 0)
+
+    def test_a_watch_that_fails_ends_it_with_status_1(self):
+        prelude, exits = self.recording_exits()
+        broken = (
+            "import select, selectors\n"
+            "def fail(*args): raise OSError('watch broke')\n"
+            "if hasattr(select, 'kqueue'):\n"
+            "    real_queue = select.kqueue\n"
+            "    class Queue:\n"
+            "        def __init__(self): self.real = real_queue()\n"
+            "        def __getattr__(self, name): return getattr(self.real, name)\n"
+            "        def control(self, changes, *args):\n"
+            "            return fail() if changes is None else "
+            "self.real.control(changes, *args)\n"
+            "    select.kqueue = Queue\n"
+            "else:\n"
+            "    select.select = fail\n"
+        )
+        self.start(prelude=prelude + broken)
+        self.assert_gone(f"waiting for pid {os.getpid()} failed: watch broke", exits, 1)
+
+    def test_sigterm_inside_a_log_write_still_ends_it(self):
+        # The signal lands on the thread that holds the log's lock.
+        prelude = (
+            "import os, signal\nreal, fired = os.fstat, []\n"
+            "def fstat(fd):\n"
+            "    if fd == 2 and not fired:\n"
+            "        fired.append(os.kill(os.getpid(), signal.SIGTERM))\n"
+            "    return real(fd)\n"
+            "os.fstat = fstat\n"
+        )
+        self.start(prelude=prelude)
+        self.exchange(HEALTH)  # its log line takes the lock
+        self.wait_for_exit()
+        self.assertFalse(os.path.lexists(self.sock))
+
+
+class TestMintProcesses(BrokerCase):
+    """A hung `aws` and what it spawned, watched through a FIFO."""
+
+    def setUp(self):
+        super().setUp()
+        self.fake_aws(HUNG_AWS)
+        fifo = os.path.join(self.root, "fifo")
+        os.mkfifo(fifo)
+        self.env["MINT_FIFO"] = fifo
+        self.reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, self.reader)
+
+    def read_grandchild(self):
+        ready, _, _ = select.select([self.reader], [], [], 30)
+        self.assertEqual(ready, [self.reader], "the grandchild still holds the FIFO")
+        return os.read(self.reader, 8)
+
+    def test_a_timed_out_mint_leaves_no_grandchild(self):
+        self.start(settings={"MINT_TIMEOUT_SECONDS": 3})
+        self.assertEqual(self.get("/creds/dev"), (500, OTHER_BODY))
+        self.assertIn("timed out after 3s", self.logged())
+        self.assertEqual(self.read_grandchild(), b"started\n")
+        self.assertEqual(self.read_grandchild(), b"")
+
+    def test_a_broker_that_ends_takes_the_mint_in_flight_with_it(self):
+        pid = self.start()
+        client = self.connect()
+        client.sendall(b"GET /creds/dev HTTP/1.0\r\n\r\n")
+        self.assertEqual(self.read_grandchild(), b"started\n")
+        os.kill(pid, signal.SIGTERM)
+        self.assertEqual(self.read_grandchild(), b"")
+        self.wait_for_exit()
+
+
+class TestRequests(BrokerCase):
+    def test_health_says_it_is_up_and_names_nothing_about_the_host(self):
+        self.start()
+        raw = self.exchange(HEALTH)
         self.assertIn(b"\r\nServer: aws-broker\r\n", raw)
+        self.assertIn(b"Content-Type: application/json\r\n", raw)
         self.assertNotIn(b"Python", raw)
+        self.assertEqual(json.loads(raw.partition(b"\r\n\r\n")[2]), {"ok": True})
 
-    def test_a_bad_request_or_method_gets_the_generic_text_not_the_stdlib_page(self):
+    def test_only_an_allowed_profile_is_served(self):
+        self.start("dev", "prod")
+        for path in ["/creds/other", "/creds/", "/creds/dev?x=1", "/creds/../dev"]:
+            with self.subTest(path=path):
+                status, body = self.get(path)
+                self.assertEqual(status, 403)
+                self.assertIn("is not allowlisted; allowed: dev, prod\n", body)
+        for path in ["/nope", "/creds", "/credsdev", "/x/creds/dev", "/"]:
+            with self.subTest(path=path):
+                self.assertEqual(self.get(path), (404, ""))
+        self.assertEqual(self.mints(), [])
+        raw = self.exchange(b"GET /creds/other HTTP/1.0\r\n\r\n")
+        self.assertIn(b"Content-Type: text/plain\r\n", raw)
+
+    def test_the_credentials_are_served_in_the_credential_process_shape(self):
+        self.start()
+        status, body = self.get("/creds/dev")
+        self.assertEqual(status, 200)
+        served = json.loads(body)
+        self.assertEqual(served.pop("Expiration")[-1], "Z")
+        self.assertEqual(
+            served,
+            {
+                "Version": 1,
+                "AccessKeyId": "AKIAEXAMPLE",
+                "SecretAccessKey": "s3cr3t-value",
+                "SessionToken": "token-value",
+            },
+        )
+        for secret in SECRETS:
+            self.assertNotIn(secret, self.logged())
+
+    def test_every_expiration_the_cli_prints_is_served_as_utc_with_a_zone(self):
+        shapes = [
+            "2099-01-01T00:00:00",
+            "2099-01-01T00:00:00Z",
+            "2099-01-01 00:00:00+00:00",
+            "2099-01-01T00:00:00+0000",
+            "2099-01-01T00:00:00.5Z",
+            "2099-01-01T00:00:00.0000000009Z",
+            "2099-01-01T01:00:00+01:00",
+            "2098-12-31T19:00:00-0500",
+        ]
+        profiles = [f"p{n}" for n in range(len(shapes))]
+        self.answers(*[credentials(Expiration=shape) for shape in shapes])
+        self.start(*profiles)
+        for profile, shape in zip(profiles, shapes):
+            with self.subTest(shape=shape):
+                served = json.loads(self.get(f"/creds/{profile}")[1])
+                self.assertEqual(served["Expiration"], "2099-01-01T00:00:00Z")
+
+    def test_a_failed_mint_is_a_500_that_keeps_the_detail_in_the_log(self):
+        detail = "arn:aws:iam::123456789012:role/x /Users/u/.aws/sso/cache"
+        good = credentials()["out"]
+        unusable = "field Expiration is unusable"
+        field = "is missing or not a non-empty string"
+        cases = [
+            (failure(f"{wording} {detail}"), SSO_BODY, detail)
+            for wording in [
+                "Token has expired",
+                "refresh failed",
+                "Error loading SSO Token: none",
+                "The SSO session associated with this profile has expired",
+            ]
+        ]
+        cases += [
+            (failure(f"{wording} {detail}"), DENIED_BODY, detail)
+            for wording in [
+                "ForbiddenException",
+                "AccessDenied",
+                "UnauthorizedException",
+            ]
+        ]
+        cases += [
+            (answer(text), OTHER_BODY, fact)
+            for text, fact in [
+                ("", "unparseable"),
+                ("not json", "unparseable"),
+                ("\xff\xfe", "unparseable"),
+                ("[]", "is a list, not an object"),
+                ("null", "is a NoneType, not an object"),
+                ('"x"', "is a str, not an object"),
+                ("3", "is a int, not an object"),
+            ]
+        ]
+        cases += [
+            (credentials(Expiration=value), OTHER_BODY, unusable)
+            for value in [
+                "soon",
+                "2030-01-02",
+                "2030-01-02T03:04:05ZZ",
+                "9999-99-99T99:99:99Z",
+                "9999-12-31T23:59:59-01:00",
+            ]
+        ]
+        cases += [
+            (credentials(**{name: value}), OTHER_BODY, f"{name} {field}")
+            for name, value in [
+                ("Expiration", ""),
+                ("Expiration", 12345),
+                ("AccessKeyId", ""),
+                ("AccessKeyId", None),
+                ("SecretAccessKey", 7),
+            ]
+        ]
+        cases += [
+            (credentials(SessionToken=None), OTHER_BODY, "long-lived"),
+            (credentials(SessionToken=""), OTHER_BODY, "long-lived"),
+            (failure(f"kaboom {detail}"), OTHER_BODY, detail),
+            (failure("bad \xff\xfe byte"), OTHER_BODY, "bad \ufffd\ufffd byte"),
+            # A CLI that fails after it printed the credentials.
+            (failure("", good, 1), OTHER_BODY, f"(exit 1): no stderr, {len(good)} b"),
+            (failure("warning: x", good), OTHER_BODY, "warning: x"),
+        ]
+        profiles = [f"p{n}" for n in range(len(cases))]
+        self.answers(*[reply for reply, _, _ in cases])
+        self.start(*profiles)
+        for profile, (reply, body, fact) in zip(profiles, cases):
+            with self.subTest(profile=profile, reply=reply):
+                expected = body % profile if "%s" in body else body
+                self.assertEqual(self.get(f"/creds/{profile}"), (500, expected))
+                line = self.logged().split(f"{profile}: mint failed: ")[1]
+                self.assertIn(fact, line.split("\n")[0])
+        for secret in SECRETS:
+            self.assertNotIn(secret, self.logged())
+        os.remove(os.path.join(self.bin, "aws"))
+        self.stop(self.written()["pid"])
+        self.env["PATH"] = self.bin
+        self.start()
+        self.assertEqual(self.get("/creds/dev"), (500, OTHER_BODY))
+        self.assertIn("'aws' is not on PATH", self.logged())
+
+    def test_the_cli_is_asked_for_the_profile_and_reads_no_stdin_of_the_broker(self):
+        self.fake_aws(
+            f"#!{sys.executable}\n"
+            "import json, os, sys\n"
+            "null = os.path.samestat(os.fstat(0), os.stat(os.devnull))\n"
+            "print(json.dumps({'AccessKeyId': 'a', 'SecretAccessKey': 's',\n"
+            "  'SessionToken': ' '.join(sys.argv[1:]) if null else 'inherited',\n"
+            "  'Expiration': '2099-01-01T00:00:00Z'}))\n"
+        )
+        # /dev/null as fd 0 of the broker must not be what makes this pass.
+        self.start(prelude="import os; os.dup2 = lambda a, b, real=os.dup2: "
+                   "None if b == 0 else real(a, b)")  # fmt: skip
+        self.assertEqual(
+            self.token(),
+            "configure export-credentials --profile dev --format process",
+        )
+
+    def test_a_bug_or_crash_answers_no_detail_and_logs_a_sanitized_traceback(self):
+        self.start(
+            prelude="import json\nreal = json.dumps\n"
+            "def dumps(value):\n"
+            "    if value == {'ok': True}: raise RuntimeError('/Users/u \\x1b[31m')\n"
+            "    return real(value)\n"
+            "json.dumps = dumps\n"
+        )
+        self.assertEqual(self.get("/health"), (500, FAILED_BODY))
+        self.assertIn("request failed: /health\nTraceback", self.logged())
+        self.assertIn("RuntimeError: /Users/u ?[31m", self.logged())
+        self.assertEqual(self.get("/nope")[0], 404)
+        self.stop(self.written()["pid"])
+        self.start(
+            prelude="import http.client\n"
+            "def parse(*a, **k): raise RuntimeError('guest said \\x1b[31m')\n"
+            "http.client.parse_headers = parse\n"
+        )
+        for _ in range(2):
+            self.assertEqual(self.exchange(HEALTH), b"")
+        self.assertIn("request handler crashed: Traceback", self.logged())
+        self.assertIn("RuntimeError: guest said ?[31m", self.logged())
+        self.assertNotIn("\x1b", self.logged())
+
+    def test_odd_requests_get_the_generic_text_or_nothing_and_break_nothing(self):
+        self.start()
         for request in [b"BREW / HTTP/1.0\r\n\r\n", b"not http at all\r\n\r\n"]:
             with self.subTest(request=request):
                 raw = self.exchange(request)
                 head, _, body = raw.partition(b"\r\n\r\n")
                 self.assertIn(int(head.split()[1]), (400, 501))
                 self.assertIn(b"Content-Type: text/plain\r\n", head)
-                self.assertEqual(body, broker.REQUEST_FAILED_BODY.encode())
+                self.assertEqual(body, FAILED_BODY.encode())
                 self.assertNotIn(b"Python", raw)
-
-    def test_json_and_text_replies_say_what_they_are(self):
-        for path, content_type in [
-            ("/health", "application/json"),
-            ("/creds/other", "text/plain"),
-            ("/nowhere", "text/plain"),
+        self.assertEqual(self.exchange(b"", half_close=True), b"")
+        for request in [
+            b"GET /creds/\xff\xfe HTTP/1.0\r\n\r\n",
+            b"GET /health HTTP/1.0\r\nX-Bad: \xff\xfe\r\n\r\n",
+            b"GET /health HTTP/1.0\n\n",
         ]:
-            with self.subTest(path=path):
-                raw = self.exchange(f"GET {path} HTTP/1.0\r\n\r\n".encode())
-                self.assertIn(f"Content-Type: {content_type}\r\n".encode(), raw)
+            with self.subTest(request=request):
+                self.assertRegex(self.exchange(request), rb"^HTTP/1\.0 (200|403) ")
 
-    def test_unlisted_profile_is_403(self):
-        for path in ["/creds/other", "/creds/", "/creds/dev?x=1", "/creds/../dev"]:
-            with self.subTest(path=path):
-                status, body = self.get(path)
-                self.assertEqual(status, 403)
-                self.assertIn("not allowlisted", body)
+    def test_a_client_that_hangs_up_early_costs_one_line_and_no_traceback(self):
+        gate = os.path.join(self.root, "gate")
+        os.mkfifo(gate)
+        self.answers({**credentials(), "gate": gate})
+        self.start()
+        client = self.connect()
+        client.sendall(b"GET /creds/dev HTTP/1.0\r\n\r\n")
+        # The open returns once the mint reads the gate; in a thread, to bound it.
+        opened = []
+        opener = threading.Thread(
+            target=lambda: opened.append(os.open(gate, os.O_WRONLY)), daemon=True
+        )
+        opener.start()
+        opener.join(30)
+        self.assertTrue(opened, "the mint never read the gate")
+        client.close()
+        os.close(opened[0])
+        self.assertEqual(self.get("/health")[0], 200)
+        self.assertEqual(self.logged().count("client connection failed"), 1)
+        self.assertNotIn("Traceback", self.logged())
 
-    def test_unknown_path_is_404(self):
-        self.assertEqual(self.get("/nope")[0], 404)
 
-    def test_good_credentials_are_served(self):
-        self.aws(aws_result(process_json()))
-        status, body = self.get("/creds/dev")
-        self.assertEqual(status, 200)
-        data = json.loads(body)
-        self.assertEqual(data["Version"], 1)
-        self.assertEqual(data["SessionToken"], "token-value")
+class TestHeadBounds(BrokerCase):
+    cap = 8192
 
-    def test_naive_expiration_is_served_with_a_zone(self):
-        self.aws(aws_result(process_json(Expiration="2099-01-01T00:00:00")))
-        status, body = self.get("/creds/dev")
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body)["Expiration"], "2099-01-01T00:00:00Z")
+    def test_the_head_may_be_as_long_as_the_cap_and_no_longer(self):
+        self.start()
 
-    def test_null_expiration_is_a_clean_500(self):
-        self.aws(aws_result(process_json(Expiration=None)))
-        status, body = self.get("/creds/dev")
-        self.assertEqual(status, 500)
-        self.assertEqual(body, OTHER_BODY)
+        def head(size):
+            filler = size - len(b"GET /health HTTP/1.0\r\nX: \r\n\r\n")
+            return b"GET /health HTTP/1.0\r\nX: " + b"a" * filler + b"\r\n\r\n"
 
-    def test_missing_session_token_is_a_clean_500(self):
-        data = json.loads(process_json())
-        del data["SessionToken"]
-        self.aws(aws_result(json.dumps(data)))
-        status, body = self.get("/creds/dev")
-        self.assertEqual(status, 500)
-        self.assertEqual(body, OTHER_BODY)
-
-    def test_an_expired_sso_session_tells_the_guest_to_log_in_on_the_host(self):
-        self.aws(aws_result(returncode=255, stderr=SSO_EXPIRED_STDERR))
-        self.assertEqual(self.get("/creds/dev"), (500, SSO_BODY))
-
-    def test_a_denied_role_tells_the_guest_it_is_no_login_problem(self):
-        self.aws(aws_result(returncode=255, stderr=DENIED_STDERR))
-        self.assertEqual(self.get("/creds/dev"), (500, DENIED_BODY))
-
-    def test_each_wording_of_an_expired_login_gets_the_sso_body(self):
-        for wording in [
-            "Token has expired",
-            "refresh failed",
-            "Error loading SSO Token: Token for dev does not exist",
-            "The SSO session associated with this profile has expired or is invalid",
+        self.assertRegex(self.exchange(head(self.cap)), rb"^HTTP/1\.0 200 ")
+        many = b"".join(b"X-%d: %s\r\n" % (n, b"a" * 90) for n in range(90))
+        for name, request in [
+            ("one line, a byte over", head(self.cap + 1)),
+            ("many headers together", b"GET /health HTTP/1.0\r\n" + many),
         ]:
-            with self.subTest(wording=wording):
-                self.caches["dev"].last_mint_attempt = None
-                self.aws(aws_result(returncode=255, stderr=f"aws: [ERROR]: {wording}"))
-                self.assertEqual(self.get("/creds/dev"), (500, SSO_BODY))
+            with self.subTest(name):
+                self.assertEqual(self.exchange(request), b"")
+                self.assertEqual(self.get("/health")[0], 200)
+        self.assertEqual(self.logged().count(f"head over {self.cap} bytes"), 2)
 
-    def test_each_wording_of_a_denial_gets_the_denied_body(self):
-        for wording in ["ForbiddenException", "AccessDenied", "UnauthorizedException"]:
-            with self.subTest(wording=wording):
-                self.caches["dev"].last_mint_attempt = None
-                self.aws(aws_result(returncode=255, stderr=f"aws: [ERROR]: {wording}"))
-                self.assertEqual(self.get("/creds/dev"), (500, DENIED_BODY))
+    def test_a_client_that_stops_or_trickles_is_cut_off_after_a_total_time(self):
+        self.start(settings={"REQUEST_HEAD_SECONDS": 0.3})
+        for sent in [b"", b"GET /hea", b"GET /health HTTP/1.0\r\nX: y"]:
+            with self.subTest(sent=sent):
+                self.assertEqual(self.exchange(sent), b"")
+        client = self.connect()
+        # A byte every 10 ms never lets a per-read timeout run out. The wait between
+        # bytes ends early when the broker hangs up.
+        for _ in range(1000):
+            try:
+                client.sendall(b"a")
+            except (BrokenPipeError, ConnectionResetError):
+                break
+            if select.select([client], [], [], 0.01)[0]:
+                break
+        else:
+            self.fail("the broker let a client trickle for over 10 s")
+        self.assertEqual(self.get("/health")[0], 200)
+        self.assertIn("head not complete after 0.3s", self.logged())
+        self.assertNotIn("Traceback", self.logged())
 
-    def test_an_unrecognised_failure_points_at_the_log(self):
-        self.aws(aws_result(returncode=255, stderr="aws: [ERROR]: kaboom"))
+
+class TestCache(BrokerCase):
+    def tokens(self, lifetime, then, settings=None):
+        """Two requests: the first mint lives `lifetime` s, `then` answers the next."""
+        self.answers(credentials(lifetime, SessionToken="first"), then)
+        self.start(settings={"MIN_REMINT_INTERVAL_SECONDS": 0, **(settings or {})})
+        return [self.token(), self.token()], len(self.mints())
+
+    def test_when_the_cache_is_served_and_when_it_is_minted_again(self):
+        second = credentials(3600, SessionToken="second")
+        boom = failure("boom")
+        window = {"REMINT_WINDOW_SECONDS": 100}
+        for name, lifetime, then, settings, served, mints in [
+            ("fresh", 3600, second, None, ["first", "first"], 1),
+            ("just outside the window", 1200, second, None, ["first", "first"], 1),
+            ("inside ten minutes", 300, second, None, ["first", "second"], 2),
+            ("a smaller window", 300, second, window, ["first", "first"], 1),
+            ("a failed remint", 300, boom, None, ["first", "first"], 2),
+            ("expired at once", -60, boom, None, [500, 500], 2),
+        ]:
+            with self.subTest(name):
+                Path(self.bin, "calls").unlink(missing_ok=True)
+                self.assertEqual(self.tokens(lifetime, then, settings), (served, mints))
+                self.stop(self.written()["pid"])
+
+    def test_each_profile_has_its_own_cache(self):
+        self.answers(*[credentials(SessionToken=name) for name in ("dev", "prod")])
+        self.start("dev", "prod")
+        for profile in ("dev", "prod", "dev"):
+            self.assertEqual(self.token(profile), profile)
+        self.assertEqual(self.mints(), ["dev", "prod"])
+
+    def test_a_failed_mint_is_followed_by_the_next_requests_own(self):
+        self.answers(failure("AccessDenied"), credentials(-60), credentials())
+        self.start(settings={"MIN_REMINT_INTERVAL_SECONDS": 0})
+        self.assertEqual(self.get("/creds/dev"), (500, DENIED_BODY % "dev"))
+        # The success in between clears the denial.
         self.assertEqual(self.get("/creds/dev"), (500, OTHER_BODY))
+        self.assertEqual(self.token(), "token-value")
 
-    def test_a_request_in_the_throttle_after_a_success_expired_gets_the_other_body(
-        self,
-    ):
-        self.aws(aws_result(process_json(Expiration="2000-01-01T00:00:00Z")))
+    def test_mints_are_throttled_whether_they_failed_or_not(self):
+        cases = [
+            ("failed", failure("\xff"), [500, 500], OTHER_BODY),
+            ("expired", credentials(-60), [500, 500], OTHER_BODY),
+            ("inside the window", credentials(300), ["token-value"] * 2, None),
+        ]
+        for name, reply, served, body in cases:
+            with self.subTest(name):
+                Path(self.bin, "calls").unlink(missing_ok=True)
+                self.answers(reply, credentials(SessionToken="again"))
+                pid = self.start()
+                self.assertEqual([self.token(), self.token()], served)
+                if body:
+                    self.assertEqual(self.get("/creds/dev"), (500, body))
+                self.assertEqual(self.mints(), ["dev"])
+                self.stop(pid)
+
+
+class TestLog(BrokerCase):
+    def test_every_line_has_its_utc_time_and_shows_no_control_bytes(self):
+        controls = "".join(map(chr, [*range(9), *range(11, 32), *range(127, 160)]))
+        mint = f"<{controls}\tend>".encode().decode("latin-1")
+        self.answers(failure(mint))
+        self.start()
+        self.get("/creds/a\x1b[31m\x07")
         self.get("/creds/dev")
-        self.assertEqual(self.get("/creds/dev"), (500, OTHER_BODY))
+        self.assertIn("/creds/a?[31m?", self.logged())
+        self.assertRegex(self.logged(), r"<\?+[?\n]*\?+\tend>")
+        self.assertEqual(set(controls) & set(self.logged()), set())
+        for line in self.logged().splitlines():
+            self.assertRegex(line, r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ")
 
-    def test_a_success_after_a_denial_is_not_remembered_as_one(self):
-        self.aws(
-            aws_result(returncode=255, stderr=DENIED_STDERR),
-            aws_result(process_json(Expiration="2000-01-01T00:00:00Z")),
-        )
-        self.assertEqual(self.get("/creds/dev"), (500, DENIED_BODY))
-        self.caches["dev"].last_mint_attempt = None
-        self.assertEqual(self.get("/creds/dev"), (500, OTHER_BODY))
-
-    def test_500_body_leaks_no_aws_detail_but_the_log_has_it(self):
-        detail = "for arn:aws:iam::123456789012:role/x at /Users/user/.aws/sso/cache/abc.json"
-        for stderr in [
-            f"Token has expired {detail}",
-            f"AccessDenied {detail}",
-            f"kaboom {detail}",
-        ]:
-            with self.subTest(stderr=stderr):
-                self.log.reset_mock()
-                self.caches["dev"].last_mint_attempt = None
-                self.aws(aws_result(returncode=255, stderr=stderr))
-                status, body = self.get("/creds/dev")
-                self.assertEqual(status, 500)
-                for leaked in [
-                    "123456789012",
-                    "/Users/user",
-                    "AccessDenied",
-                    "Token has expired",
-                    "arn:aws",
-                    "kaboom",
-                ]:
-                    self.assertNotIn(leaked, body)
-                self.assertIn("123456789012", self.logged())
-
-    def test_every_broker_log_line_starts_with_a_utc_timestamp(self):
-        with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            REAL_LOG("hello")
-        self.assertRegex(
-            stderr.getvalue(), r"\A\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ hello\n\Z"
-        )
-
-    def test_unexpected_exception_is_a_clean_500_and_logged(self):
-        boom = RuntimeError("secret detail /Users/user/x")
-        for path in ["/creds/dev", "/health"]:
-            with self.subTest(path=path):
-                with (
-                    mock.patch.object(broker.ProfileCache, "get", side_effect=boom),
-                    mock.patch.object(broker.GuestHandler, "health", side_effect=boom),
-                ):
-                    status, body = self.get(path)
-                self.assertEqual(status, 500)
-                self.assertNotIn("secret detail", body)
-                self.assertNotIn("/Users/user", body)
-                self.assertIn("broker.log", body)
-                self.assertIn("RuntimeError", self.logged())
-                self.assertEqual(self.get("/nope")[0], 404)
-
-    def test_control_bytes_in_a_guest_path_never_reach_the_log(self):
-        self.log.side_effect = REAL_LOG
-        with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            status, _ = self.get("/creds/a\x1b[31m")
-        self.assertEqual(status, 403)
-        self.assertIn("/creds/a?[31m", stderr.getvalue())
-        self.assertNotIn("\x1b", stderr.getvalue())
-
-    def test_control_bytes_in_a_failed_request_path_never_reach_the_log(self):
-        self.log.side_effect = REAL_LOG
-        with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            with mock.patch.object(
-                broker.GuestHandler, "route", side_effect=ValueError("x")
-            ):
-                status, _ = self.get("/creds/a\x1b[31m")
-        self.assertEqual(status, 500)
-        self.assertIn("request failed", stderr.getvalue())
-        self.assertNotIn("\x1b", stderr.getvalue())
-
-    def test_a_long_request_path_is_clipped_in_the_log(self):
+    def test_a_flood_of_long_requests_is_clipped_and_kept_under_the_cap(self):
+        cap = 4096
+        self.start(settings={"LOG_MAX_BYTES": cap})
         path = "/" + "x" * 4000
         self.assertEqual(self.get(path)[0], 404)
         self.assertNotIn(path, self.logged())
-        self.assertIn("more)", self.logged())
-
-    def test_a_flood_of_requests_leaves_the_log_and_its_backup_under_the_cap(self):
-        self.log.side_effect = REAL_LOG
-        path = broker_log_path(self.sock)
-        saved_fd = os.dup(2)
-        self.addCleanup(os.close, saved_fd)
-        self.addCleanup(os.dup2, saved_fd, 2)
-        cap = 4096
-        with (
-            mock.patch.object(broker, "LOG_MAX_BYTES", cap),
-            mock.patch.object(sys, "stderr", broker.CappedLog(path)),
-        ):
-            for n in range(200):
-                self.assertEqual(self.get("/nope-%d" % n)[0], 404)
-        for name in (path, path + ".1"):
+        self.assertRegex(self.logged(), r"x\.\.\.\(\d+ more\)")
+        for n in range(200):
+            self.assertEqual(self.get("/nope-%d" % n)[0], 404)
+        for name in (self.log, self.log + ".1"):
             self.assertLessEqual(os.path.getsize(name), cap, name)
             self.assertEqual(stat.S_IMODE(os.stat(name).st_mode), 0o600, name)
-        with open(path) as handle:
-            self.assertIn("/nope-199 ", handle.read())
-
-    def test_secrets_never_reach_the_log(self):
-        self.aws(aws_result(process_json()))
-        self.get("/creds/dev")
-        for secret in ["s3cr3t-value", "token-value", "AKIAEXAMPLE"]:
-            self.assertNotIn(secret, self.logged())
-
-    def test_a_client_that_hangs_up_early_costs_one_line_and_no_traceback(self):
-        in_mint, release = self.hung_mint()
-        failed_write_logged = threading.Event()
-        self.log.side_effect = lambda line: (
-            failed_write_logged.set() if "client connection failed" in line else None
-        )
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
-            c.connect(self.sock)
-            c.sendall(b"GET /creds/dev HTTP/1.0\r\n\r\n")
-            self.assertTrue(in_mint.wait(10))
-        release.set()  # the answer is written to a closed connection
-        self.assertTrue(failed_write_logged.wait(10))
-        self.assertEqual(self.get("/health")[0], 200)
-        self.assertNotIn("Traceback", self.logged())
-        self.assertEqual(self.logged().count("client connection failed"), 1)
-
-
-def minted(token, seconds):
-    return aws_result(process_json(SessionToken=token, Expiration=expires_in(seconds)))
-
-
-class TestCredentialCache(ServedBroker):
-    def test_a_valid_cache_is_served_without_minting_again(self):
-        run = self.aws(minted("first", 3600), minted("second", 3600))
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(run.call_count, 1)
-
-    def test_credentials_inside_the_ten_minute_window_are_minted_again(self):
-        run = self.aws(minted("first", 300), minted("second", 3600))
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(self.served_token(), "second")
-        self.assertEqual(run.call_count, 2)
-
-    def test_credentials_just_outside_the_window_are_not_minted_again(self):
-        run = self.aws(minted("first", 1200), minted("second", 3600))
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(run.call_count, 1)
-
-    def test_the_window_is_the_remint_window_constant(self):
-        run = self.aws(minted("first", 300), minted("second", 3600))
-        with mock.patch.object(broker, "REMINT_WINDOW_SECONDS", 100):
-            self.assertEqual(self.served_token(), "first")
-            self.assertEqual(self.served_token(), "first")
-        self.assertEqual(run.call_count, 1)
-
-    def test_a_failed_remint_keeps_serving_the_cache_while_it_is_unexpired(self):
-        run = self.aws(minted("first", 300), aws_result(returncode=255, stderr="boom"))
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(run.call_count, 2)
-
-    def test_a_mint_that_returns_expired_credentials_serves_a_500(self):
-        self.aws(minted("stale", -60))
-        self.assertEqual(self.served_token(), 500)
-
-    def test_the_next_request_mints_again_after_a_failed_mint(self):
-        run = self.aws(aws_result(returncode=255, stderr="boom"), minted("ok", 3600))
-        self.assertEqual(self.served_token(), 500)
-        self.assertEqual(self.served_token(), "ok")
-        self.assertEqual(run.call_count, 2)
-
-    def test_each_profile_has_its_own_cache(self):
-        run = self.aws(minted("for-dev", 3600), minted("for-prod", 3600))
-        self.assertEqual(self.served_token("dev"), "for-dev")
-        self.assertEqual(self.served_token("prod"), "for-prod")
-        self.assertEqual(self.served_token("dev"), "for-dev")
-        profiles = [call.args[0][4] for call in run.call_args_list]
-        self.assertEqual(profiles, ["dev", "prod"])
-
-
-class TestRemintThrottle(ServedBroker):
-    min_remint_interval = 3600.0
-
-    def test_a_remint_inside_the_throttle_interval_is_not_attempted(self):
-        run = self.aws(minted("first", 300), minted("second", 3600))
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(self.served_token(), "first")
-        self.assertEqual(run.call_count, 1)
-
-    def test_a_failed_first_mint_is_not_retried_inside_the_interval(self):
-        run = self.aws(aws_result(returncode=255, stderr="boom"), minted("ok", 3600))
-        self.assertEqual(self.served_token(), 500)
-        self.assertEqual(self.served_token(), 500)
-        self.assertEqual(run.call_count, 1)
-
-
-class TestMalformedRequests(ServedBroker):
-    def assert_still_serving(self):
-        self.assertEqual(self.get("/health")[0], 200)
-
-    def test_an_empty_request_gets_no_answer_and_does_not_hurt_the_broker(self):
-        self.assertEqual(self.exchange(b"", half_close=True), b"")
-        self.assert_still_serving()
-
-    def test_bytes_that_are_not_utf8_are_handled(self):
-        for name, request in [
-            ("in the path", b"GET /creds/\xff\xfe HTTP/1.0\r\n\r\n"),
-            ("in a header", b"GET /health HTTP/1.0\r\nX-Bad: \xff\xfe\r\n\r\n"),
-        ]:
-            with self.subTest(name):
-                answer = self.exchange(request)
-                self.assertRegex(answer, rb"^HTTP/1\.[01] (200|403) ")
-                self.assert_still_serving()
-
-
-class TestRequestHeadCap(ServedBroker):
-    """The request line and headers together may be MAX_REQUEST_HEAD_BYTES; a
-    client that sends more is closed unanswered."""
-
-    cap = broker.MAX_REQUEST_HEAD_BYTES
-
-    def request_of(self, size):
-        """A GET /health whose request line and headers are `size` bytes."""
-        filler = size - len(b"GET /health HTTP/1.0\r\nX: \r\n\r\n")
-        return b"GET /health HTTP/1.0\r\nX: " + b"a" * filler + b"\r\n\r\n"
-
-    def test_a_head_of_exactly_the_cap_is_served(self):
-        answer = self.exchange(self.request_of(self.cap))
-        self.assertRegex(answer, rb"^HTTP/1\.[01] 200 ")
-
-    def test_one_line_a_byte_over_the_cap_is_closed_unanswered(self):
-        self.assertEqual(self.exchange(self.request_of(self.cap + 1)), b"")
-        self.assertIn(f"over {self.cap} bytes", self.logged())
-        self.assertEqual(self.get("/health")[0], 200)
-
-    def test_many_small_headers_over_the_cap_together_are_closed_unanswered(self):
-        headers = b"".join(b"X-%d: %s\r\n" % (n, b"a" * 90) for n in range(90))
-        self.assertGreater(len(headers), self.cap)
-        self.assertEqual(self.exchange(b"GET /health HTTP/1.0\r\n" + headers), b"")
-        self.assertEqual(self.get("/health")[0], 200)
-
-
-class TestStalledClient(ServedBroker):
-    """The head's time budget is patched to a few milliseconds; a client that
-    stops sending is dropped and the next one is served."""
-
-    def setUp(self):
-        patch = mock.patch.object(broker, "REQUEST_HEAD_SECONDS", 0.05)
-        patch.start()
-        self.addCleanup(patch.stop)
-        super().setUp()
-
-    def test_a_client_that_stops_sending_is_cut_off_at_every_point(self):
-        for sent in [
-            b"",
-            b"GET /hea",
-            b"GET /health HTTP/1.0\r\n",
-            b"GET /health HTTP/1.0\r\nX: y",
-        ]:
-            with self.subTest(sent=sent):
-                self.assertEqual(self.exchange(sent), b"")
-        self.assertEqual(self.get("/health")[0], 200)
-        self.assertNotIn("Traceback", self.logged())
-
-
-class TestTricklingClient(ServedBroker):
-    """A client that sends a byte whenever the socket would time out is not
-    stalled by any per-recv measure; the head's total time still ends it."""
-
-    def setUp(self):
-        patch = mock.patch.object(broker, "REQUEST_HEAD_SECONDS", 0.3)
-        patch.start()
-        self.addCleanup(patch.stop)
-        super().setUp()
-
-    def test_a_trickler_cannot_starve_the_next_client_beyond_the_deadline(self):
-        first_byte_sent = threading.Event()
-        cut_off = threading.Event()
-
-        def trickle():
-            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
-                c.connect(self.sock)
-                try:
-                    while True:
-                        c.sendall(b"a")
-                        first_byte_sent.set()
-                        # Readable means the broker closed (or answered): stop.
-                        if select.select([c], [], [], 0.01)[0]:
-                            break
-                except (BrokenPipeError, ConnectionResetError):
-                    pass
-            cut_off.set()
-
-        trickler = threading.Thread(target=trickle, daemon=True)
-        trickler.start()
-        self.assertTrue(first_byte_sent.wait(10))
-        self.assertEqual(self.get("/health")[0], 200)
-        self.assertTrue(cut_off.wait(10))
-        self.assertIn("not complete", self.logged())
-
-
-class TestControlSocket(ServedBroker):
-    def setUp(self):
-        super().setUp()
-        self.serve(broker.bind_control_server(self.ctl, self.caches, 4242)[0])
-
-    def test_health_is_the_contract_yo_reads(self):
-        status, body = self.get("/health", sock=self.ctl)
-        self.assertEqual(status, 200)
-        # Exactly these keys: the allow list as given, the watched pid as
-        # given, the broker's own pid.
-        self.assertEqual(
-            json.loads(body),
-            {"allow": sorted(self.allow), "pid": os.getpid(), "watch_pid": 4242},
-        )
-
-    def test_credentials_are_never_served_on_it(self):
-        run = self.aws(aws_result(process_json()))
-        self.assertEqual(self.get("/creds/dev", sock=self.ctl)[0], 404)
-        run.assert_not_called()
-
-    def test_health_is_answered_while_the_guest_socket_is_inside_a_mint(self):
-        in_mint, release = self.hung_mint()
-        guest = threading.Thread(target=self.get, args=("/creds/dev",))
-        guest.start()
-        self.addCleanup(guest.join)
-        self.addCleanup(release.set)  # before the join, which waits for the mint
-        self.assertTrue(in_mint.wait(10))
-        self.assertEqual(self.get("/health", sock=self.ctl)[0], 200)
-        release.set()
-
-
-class TestBindServers(SocketDirCase):
-    def test_both_sockets_are_bound_and_both_identities_recorded(self):
-        bound = broker.bind_servers(self.sock, self.ctl, {}, 1)
-        self.addCleanup(bound.guest.server_close)
-        self.addCleanup(bound.control.server_close)
-        self.assertEqual([b.path for b in bound.sockets], [self.sock, self.ctl])
-        for path, identity in bound.sockets:
-            st = os.lstat(path)
-            self.assertEqual(identity, (st.st_dev, st.st_ino))
-            self.assertEqual(stat.S_IMODE(st.st_mode), 0o600)
-
-    def test_a_control_socket_that_cannot_be_bound_leaves_no_guest_socket(self):
-        missing = os.path.join(self.dir, "no-such-dir", "c.sock")
-        out = self.fails(broker.bind_servers, self.sock, missing, {}, 1)
-        self.assertIn("cannot bind", out)
-        self.assertFalse(os.path.lexists(self.sock))
-
-    def test_unlinking_the_bound_sockets_removes_both(self):
-        bound = broker.bind_servers(self.sock, self.ctl, {}, 1)
-        bound.guest.server_close()
-        bound.control.server_close()
-        broker.unlink_bound(bound.sockets)
-        self.assertFalse(os.path.lexists(self.sock))
-        self.assertFalse(os.path.lexists(self.ctl))
-
-
-class TestControlSocketReclaim(SocketDirCase):
-    @unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-    def test_a_live_control_socket_stops_a_second_broker_and_leaves_no_guest_socket(
-        self,
-    ):
-        live, _ = broker.bind_guest_server(self.ctl, {}, 1)
-        self.addCleanup(live.server_close)
-        done = subprocess.run(
-            broker_argv(self.sock, self.ctl), capture_output=True, text=True, timeout=30
-        )
-        self.assertEqual(done.returncode, 1, done.stderr)
-        self.assertEqual(
-            done.stdout,
-            "ERROR=another aws-broker is already serving %s\n" % self.ctl,
-        )
-        self.assertFalse(os.path.lexists(self.sock))
-
-    @unittest.skipUnless(HAS_PID_WATCH, "this Python has neither kqueue nor pidfd_open")
-    def test_a_stale_control_socket_is_replaced(self):
-        stale, _ = broker.bind_guest_server(self.ctl, {}, 1)
-        stale.server_close()  # closed but the file remains
-        self.start_broker()
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
-            probe.connect(self.ctl)
-
-
-class TestHandlerCrash(ServedBroker):
-    def test_a_traceback_from_a_crashed_handler_is_sanitized_like_every_log_line(self):
-        self.log.side_effect = REAL_LOG
-        boom = RuntimeError("guest said \x1b[31m")
-        with contextlib.redirect_stderr(io.StringIO()) as stderr:
-            with mock.patch.object(
-                broker.HealthHandler, "handle_one_request", side_effect=boom
-            ):
-                self.assertEqual(self.exchange(b"GET /health HTTP/1.0\r\n\r\n"), b"")
-            self.assertEqual(self.get("/health")[0], 200)
-        self.assertIn("RuntimeError: guest said ?[31m", stderr.getvalue())
-        self.assertNotIn("\x1b", stderr.getvalue())
+        self.assertIn("/nope-199 ", self.logged())
 
 
 if __name__ == "__main__":

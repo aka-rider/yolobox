@@ -1,13 +1,9 @@
-# The guest's egress table: the host and every private network are off limits,
-# except Lima's gateway (gvproxy's NAT to the host's own loopback) for DNS.
-# One atomic transaction: `table`, `delete table` and `table {..}` in one file,
-# so a reload swaps the rules with no instant at which the table is missing.
+# The guest's egress table: the host and every private network are off limits, except Lima's
+# gateway (NAT to the host's own loopback) for DNS. `table`, `delete table` and `table {..}` in
+# one file are one transaction, so a reload never leaves the box without the table.
 #
-# The table judges destinations, not interfaces: every chain of the output hook
-# sees the interface of the route taken before the hook, and a DNAT that
-# reroutes does not update it, so oifname cannot say where a packet leaves.
-# Priority -20 runs after mangle (-150) and dstnat (-100), so the destination
-# judged here is the final one.
+# It judges destinations, not interfaces: a DNAT that reroutes does not update oifname. Priority
+# -20 runs after mangle (-150) and dstnat (-100), so the destination judged here is the final one.
 #
 # 198.18.0.0/15: a fake-IP proxy's range, a relay to the LAN by name.
 # 64:ff9b:1::/48: local-use NAT64, a relay to the private v4 ranges.
@@ -33,8 +29,7 @@ table inet yolobox-egress {
     ip6 daddr $private_ip6 limit rate 6/minute burst 3 packets log prefix "yolobox-egress: blocked: " level warn
     ip6 daddr $private_ip6 counter reject with icmpx type admin-prohibited
   }
-  # The output hook sees only what the box itself sends; a routed packet takes
-  # the forward hook instead, so this chain drops it: the box routes for nobody.
+  # A routed packet takes this hook instead: the box routes for nobody.
   chain forward {
     type filter hook forward priority -20; policy drop;
     limit rate 6/minute burst 3 packets log prefix "yolobox-egress: forward: " level warn

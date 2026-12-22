@@ -1,0 +1,41 @@
+{
+  "blockedActGact": true,
+  "blockedBluetooth": true,
+  "blockedClsU32": true,
+  "blockedSchFqCodel": false,
+  "blockedSchNetem": true,
+  "containerEventsLogger": "file",
+  "containerLogDriver": "k8s-file",
+  "firewallDropsSpoofedGateway": true,
+  "ghosttyTerminfo": true,
+  "guestagentCondition": "/mnt/lima-cidata/lima-guestagent",
+  "guestagentEnable": true,
+  "guestagentRunsTheBinary": true,
+  "initrdSshdCarriesStage2Banner": false,
+  "initrdSshdPenaltiesOff": true,
+  "localNixHelpers": [
+    "d /home/agent/lizard 0755 agent users -",
+    "d /home/agent/lizard:0 0755 agent users -"
+  ],
+  "renderedPtraceScope": true,
+  "renderedUnprivilegedUsernsClone": false,
+  "rosetta": {
+    "aarch64-linux": true,
+    "x86_64-linux": false
+  },
+  "sshAllowUsers": [
+    "ci@192.168.5.2",
+    "agent@192.168.5.2"
+  ],
+  "sshBanner": "yolobox-stage2",
+  "sshPenaltyExempt": "192.168.5.2",
+  "swapAt0": [],
+  "swapAt4096": [
+    4096
+  ],
+  "swapDefaultApplies": true,
+  "swapGrowthGuard": true,
+  "swapRemovedAt0": true,
+  "sysctlIoUringDisabled": 2,
+  "sysctlLocalPortRange": "10240 32767"
+}

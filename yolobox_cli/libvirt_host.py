@@ -1,11 +1,4 @@
-"""What the Linux host must hold for a box to run on it.
-
-The preflight of the host (virsh, the daemon's version, the host unit, the
-`yolobox-vm` account, the port window), what only a start needs (the passt
-socket directory, the resolver's label), and the two reads yo makes of a
-domain's XML: its yolobox marker and the host ports it forwards. Only
-libvirt.py imports this module.
-"""
+"""What the Linux host must hold for a box, and the reads of a domain's XML."""
 
 from __future__ import annotations
 
@@ -13,175 +6,119 @@ import errno
 import os
 import pwd
 import re
-import shutil
 import subprocess
 import xml.etree.ElementTree as ET
-from typing import List, Optional, Tuple
+from typing import List, Tuple
 
 from . import proc, ui
-from .config import FACTS, KIB, MAX_PORT, SCRIPT_DIR
+from .common import FACTS, SCRIPT_DIR
+from .config import KIB, MAX_PORT
 from .ui import YoError
 
-
 LIBVIRT_URI = "qemu:///system"
+LIBVIRT_POOL = "default"
 LIBVIRT_MIN_VERSION = (12, 2, 0)
 # The static account every domain runs as, and the unit that loads its table.
 VM_USER = FACTS["vm_user"]
 HOST_UNIT = "yolobox-host.service"
 # Where libvirt puts passt's sockets; host-setup gives VM_USER write access there.
 PASST_DIR = FACTS["passt_dir"]
-# The namespace of the domain metadata that marks a domain as a yolobox's.
-DOMAIN_NS = FACTS["domain_ns"]
-MARKER_TAG = "{%s}instance" % DOMAIN_NS
-# The host resolver passt hands the guest, and the only SELinux type of it that
-# passt_t may read.
+# The domain metadata that marks a domain as a yolobox's.
+MARKER_TAG = f"{{{FACTS['domain_ns']}}}instance"
+# The host ports a domain's passt takes, and the guest ports they reach.
+FORWARDS = "devices/interface/portForward/range"
+# The host resolver passt hands the guest, and the one SELinux type passt_t may read.
 RESOLV_CONF = FACTS["host_resolv_conf"]
 RESOLV_CONF_TYPE = FACTS["host_resolv_conf_type"]
-LIBVIRT_POOL = "default"
 PORT_RANGE_FILE = "/proc/sys/net/ipv4/ip_local_port_range"
 MEMINFO_FILE = "/proc/meminfo"
-
-
-def host_setup_hint() -> str:
-    return "run: sudo bash %s" % (SCRIPT_DIR / "linux" / "host-setup.sh")
+# IANA's registered ports end at 49151.
+DYNAMIC_PORTS_START = 49152
+DAEMON_VERSION_RE = re.compile(
+    r"^\s*Running against daemon:\s*(\d+(?:\.\d+)*)\s*$", re.M | re.I
+)
+LISTENER_UID_RE = re.compile(r"\buid:(\d+)\b")
+LISTENER_INODE_RE = re.compile(r"\bino:\d+\b")
+HOST_SETUP = f"run: sudo bash {SCRIPT_DIR / 'linux' / 'host-setup.sh'}"
 
 
 def virsh(*args: str, check: bool = True, **kwargs) -> subprocess.CompletedProcess:
     return proc.run(["virsh", "-c", LIBVIRT_URI, *args], check=check, **kwargs)
 
 
-def spawn_virsh(*args: str) -> subprocess.Popen:
-    """A virsh that outlives the call (`virsh event`), text on both pipes."""
-    return proc.spawn(
-        ["virsh", "-c", LIBVIRT_URI, *args],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-
-
-def parse_version(text: str) -> Tuple[int, ...]:
-    word = text.strip()
-    if not re.fullmatch(r"\d+(\.\d+)*", word):
-        raise YoError("cannot read a version from %r" % text)
-    return tuple(int(field) for field in word.split("."))
-
-
-DAEMON_VERSION_RE = re.compile(r"^\s*Running against daemon:\s*(\S+)\s*$", re.M | re.I)
-
-
-def parse_daemon_version(version_output: str) -> Tuple[int, ...]:
-    """The libvirt daemon's version, from `virsh version --daemon`.
-
-    The daemon is what starts passt and reads the domain XML, so its version is
-    the one that counts; the client library may be newer than the daemon.
-    """
-    found = DAEMON_VERSION_RE.search(version_output)
+def daemon_version() -> Tuple[int, ...]:
+    """The daemon's version, not the client's: the daemon starts passt."""
+    said = virsh("version", "--daemon").stdout
+    found = DAEMON_VERSION_RE.search(said)
     if found is None:
         raise YoError(
-            "cannot find the daemon's version in `virsh version --daemon`: %r"
-            % version_output
+            f"cannot find the daemon's version in `virsh version --daemon`: {said!r}"
         )
-    return parse_version(found.group(1))
+    return tuple(int(field) for field in found.group(1).split("."))
 
 
-# The first port the window may start at: IANA's registered ports end at
-# 49151, and a host whose ephemeral range ends below that would otherwise hand
-# yo a port a registered service may listen on.
-DYNAMIC_PORTS_START = 49152
+def read_host_file(path: str) -> str:
+    try:
+        with open(path, "r") as handle:
+            return handle.read()
+    except OSError as failure:
+        raise YoError(f"cannot read {path}: {ui.os_error_reason(failure)}")
 
 
-def host_port_window(range_text: str) -> range:
-    """The host ports yo may bind: the ones above the kernel's ephemeral range.
-
-    Nothing the kernel hands out as a source port, and no registered service,
-    lives there, so a port picked from it cannot collide with either.
-    """
-    fields = range_text.split()
-    if len(fields) != 2 or not all(proc.is_ascii_number(field) for field in fields):
-        raise YoError(
-            "%s holds %r, not two port numbers" % (PORT_RANGE_FILE, range_text)
-        )
-    # Never below the dynamic ports: a host whose range ends at 30000 would
-    # otherwise offer 30001-49151, where registered services listen.
+def read_port_window() -> range:
+    """The host ports yo may bind: above the kernel's ephemeral range and above any
+    registered service, so a picked port collides with neither."""
+    text = read_host_file(PORT_RANGE_FILE)
+    fields = text.split()
+    if len(fields) != 2 or not all(map(proc.is_ascii_number, fields)):
+        raise YoError(f"{PORT_RANGE_FILE} holds {text!r}, not two port numbers")
     first = max(int(fields[1]) + 1, DYNAMIC_PORTS_START)
     if first > MAX_PORT:
         raise YoError(
-            "the kernel's ephemeral port range ends at %s (%s), so no host port is "
-            "left above it for the box's ssh forward; lower the range's end with "
-            "sysctl net.ipv4.ip_local_port_range" % (fields[1], PORT_RANGE_FILE)
+            f"the kernel's ephemeral port range ends at {fields[1]} "
+            f"({PORT_RANGE_FILE}), so no host port is left above it for the box's ssh "
+            "forward; lower the range's end with sysctl net.ipv4.ip_local_port_range"
         )
     return range(first, MAX_PORT + 1)
 
 
-def read_port_window() -> range:
-    try:
-        with open(PORT_RANGE_FILE, "r") as handle:
-            return host_port_window(handle.read())
-    except OSError as failure:
-        raise YoError(
-            "cannot read %s: %s" % (PORT_RANGE_FILE, ui.os_error_reason(failure))
-        )
-
-
-def resolver_label_gap() -> Optional[str]:
-    """What keeps passt from reading the host's resolver, or None when nothing does.
-
-    passt_t may read only net_conf_t. A resolv.conf written by rename (a root
-    editor over resolved's stub) keeps the editor's label, passt is denied, and
-    the guest's DHCP lease then carries no DNS server. passt reads the file only
-    when a domain starts. Without SELinux the kernel has no label to answer
-    with, and then none can deny passt.
-    """
+def require_resolver_label() -> None:
+    """passt_t may read only net_conf_t: a resolv.conf an editor replaced keeps the
+    editor's label, and the guest then gets no DNS server. No SELinux, no label."""
     target = os.path.realpath(RESOLV_CONF)
     try:
         raw = os.getxattr(target, "security.selinux")
     except OSError as failure:
         if failure.errno in (errno.ENODATA, errno.EOPNOTSUPP):
-            return None
-        raise YoError(
-            "cannot read the SELinux label of %s: %s"
-            % (target, ui.os_error_reason(failure))
-        )
-    # `user:role:type:level`, NUL-terminated; the level holds colons itself.
+            return
+        reason = ui.os_error_reason(failure)
+        raise YoError(f"cannot read the SELinux label of {target}: {reason}")
+    # `user:role:type:level`, NUL-terminated.
     label = raw.rstrip(b"\0").decode("utf-8", "replace")
-    fields = label.split(":", 3)
-    if len(fields) >= 3 and fields[2] == RESOLV_CONF_TYPE:
-        return None
-    return (
-        "passt cannot read the host resolver %s, labelled '%s' instead of type %s, "
-        'so the guest would get no DNS — fix it with: sudo restorecon -F "$(readlink -f %s)"'
-        % (target, ui.shown(label), RESOLV_CONF_TYPE, RESOLV_CONF)
-    )
+    if label.split(":")[2:3] != [RESOLV_CONF_TYPE]:
+        raise YoError(
+            f"passt cannot read the host resolver {target}, labelled "
+            f"'{ui.shown(label)}' instead of type {RESOLV_CONF_TYPE}, so the guest "
+            "would get no DNS — fix it with: sudo restorecon -F "
+            f'"$(readlink -f {RESOLV_CONF})"'
+        )
 
 
 def forwarded_host_ports(root: ET.Element) -> List[int]:
-    """Every host port any domain's <portForward> takes, read leniently: a
-    range whose start or end is not a number is skipped, since a foreign
-    domain's XML is never read strictly."""
-    ports = []
-    for rng in root.findall("devices/interface/portForward/range"):
-        start, end = rng.get("start", ""), rng.get("end", "")
-        if not proc.is_ascii_number(start):
-            continue
-        last = int(end) if proc.is_ascii_number(end) else int(start)
-        ports.extend(range(int(start), last + 1))
+    """Every host port a domain's <portForward> takes. Lenient: not yo's XML."""
+    ports: List[int] = []
+    for forward in root.findall(FORWARDS):
+        start = forward.get("start", "")
+        if proc.is_ascii_number(start):
+            ports += range(int(start), int(forward.get("end") or start) + 1)
     return ports
 
 
 def meminfo_bytes(field: str) -> int:
-    """The `field` line of /proc/meminfo, in bytes. A missing, garbled or
-    unreadable one is an error: no other field stands in for it."""
-    try:
-        with open(MEMINFO_FILE, "r") as handle:
-            text = handle.read()
-    except OSError as failure:
-        raise YoError(
-            "cannot read %s: %s" % (MEMINFO_FILE, ui.os_error_reason(failure))
-        )
-    found = re.search(r"^%s:[ \t]+(\d+) kB$" % re.escape(field), text, re.M)
+    """The `field` line of /proc/meminfo, in bytes; no other field stands in."""
+    found = re.search(rf"^{field}:[ \t]+(\d+) kB$", read_host_file(MEMINFO_FILE), re.M)
     if found is None:
-        raise YoError("%s has no %s line in kB" % (MEMINFO_FILE, field))
+        raise YoError(f"{MEMINFO_FILE} has no {field} line in kB")
     return int(found.group(1)) * KIB
 
 
@@ -189,146 +126,74 @@ def domain_root(xml_text: str) -> ET.Element:
     try:
         return ET.fromstring(xml_text)
     except ET.ParseError as failure:
-        raise YoError("virsh dumpxml printed unparseable XML: %s" % failure)
-
-
-def domain_marker(root: ET.Element) -> Optional[str]:
-    """The yolobox:instance metadata, None for a domain that is not a yolobox's."""
-    marker = root.find("metadata/" + MARKER_TAG)
-    return (marker.text or "").strip() if marker is not None else None
+        raise YoError(f"virsh dumpxml printed unparseable XML: {failure}")
 
 
 def vm_account() -> Tuple[int, int]:
     try:
         account = pwd.getpwnam(VM_USER)
     except KeyError:
-        raise YoError(
-            "the account %s does not exist — %s" % (VM_USER, host_setup_hint())
-        )
+        raise YoError(f"the account {VM_USER} does not exist — {HOST_SETUP}")
     return account.pw_uid, account.pw_gid
 
 
-LISTENER_UID_RE = re.compile(r"\buid:(\d+)\b")
-LISTENER_INODE_RE = re.compile(r"\bino:\d+\b")
-
-
 def listener_uids(ss_output: str) -> List[int]:
-    """The owner uid of each socket in `ss -ltnHe` output (root is not needed).
-
-    ss's -e details always carry `ino:`, and `uid:` only for an owner that is
-    not root, so a line with its `ino:` and no `uid:` is root's. A line without
-    the details is an answer yo has no name for, and an error showing it.
-    """
+    """The owner uid of each socket in `ss -ltnHe` output."""
     uids = []
-    for line in ss_output.splitlines():
-        if not line.strip():
-            continue
+    for line in filter(str.strip, ss_output.splitlines()):
         found = LISTENER_UID_RE.search(line)
-        if found is not None:
-            uids.append(int(found.group(1)))
-        elif LISTENER_INODE_RE.search(line) is not None:
-            uids.append(0)
-        else:
+        # ss prints no uid: for root; its ino: shows the details are there.
+        if found is None and LISTENER_INODE_RE.search(line) is None:
             raise YoError(
-                "`ss -ltnHe` printed a listener without its details (no ino:), so "
-                "yo cannot tell who owns it: %s" % ui.shown(line.strip())
+                "`ss -ltnHe` printed a listener without its details (no ino:), so yo "
+                f"cannot tell who owns it: {ui.shown(line.strip())}"
             )
+        uids.append(int(found.group(1)) if found else 0)
     return uids
 
 
-def acl_effective_permissions(getfacl_output: str, user: str) -> Optional[str]:
-    """The permissions `user` really has through the ACL entry `getfacl` printed.
-
-    The entry is ANDed with the mask, as the kernel does; the `#effective:`
-    comment is ignored. None when the ACL has no entry for the user. Default
-    entries (`default:user:...`) are other lines and never match.
-    """
-    entry: Optional[str] = None
-    mask: Optional[str] = None
-    for line in getfacl_output.splitlines():
-        fields = line.split("#", 1)[0].strip().split(":")
-        if fields[:2] == ["user", user] and len(fields) == 3:
-            entry = fields[2]
-        elif fields[:2] == ["mask", ""] and len(fields) == 3:
-            mask = fields[2]
-    if entry is None:
-        return None
-    if mask is None:
-        raise YoError(
-            "getfacl printed an entry for %s but no mask:\n%s" % (user, getfacl_output)
-        )
-    return "".join(
-        letter if letter in entry and letter in mask else "-" for letter in "rwx"
-    )
-
-
-def passt_dir_gap() -> Optional[str]:
-    """What keeps VM_USER from writing in PASST_DIR, or None when it can.
-
-    libvirt recomputes the directory's ACL mask each time it starts a passt
-    domain, and the entry host-setup grants is only as wide as the mask.
-    """
+def require_passt_dir() -> None:
+    """VM_USER must be able to write in PASST_DIR. libvirt recomputes the ACL mask at
+    every passt start, which can cut VM_USER's entry down."""
     proc.require_tool("getfacl", "install the acl package")
     listing = proc.run(["getfacl", "--absolute-names", PASST_DIR])
-    remedy = (
-        "fix it with: sudo setfacl -m u:%s:rwx,m::rwx %s; to keep it fixed when "
-        "libvirt starts another passt domain, install the libvirt hook: %s"
-        % (VM_USER, PASST_DIR, host_setup_hint())
-    )
     if listing.returncode != 0:
-        return "cannot read the ACL of %s (%s) — %s" % (
-            PASST_DIR,
-            (listing.stderr or "").strip() or "getfacl exit %d" % listing.returncode,
-            host_setup_hint(),
+        said = proc.what_it_said(listing)
+        raise YoError(f"cannot read the ACL of {PASST_DIR}{said} — {HOST_SETUP}")
+    # The kernel gives an entry only what the mask has too.
+    lines = [line.split("#")[0].strip() for line in listing.stdout.splitlines()]
+    acl = dict(line.rsplit(":", 1) for line in lines if line.count(":") == 2)
+    entry, mask = acl.get(f"user:{VM_USER}"), acl.get("mask:")
+    if entry is None or mask is None or "w" not in entry or "w" not in mask:
+        raise YoError(
+            f"passt cannot bind its socket in {PASST_DIR}: it has "
+            f"{'no ACL entry' if entry is None else f'the ACL entry {entry}'} for "
+            f"{VM_USER} and {'no mask' if mask is None else f'the mask {mask}'}; fix "
+            f"it with: sudo setfacl -m u:{VM_USER}:rwx,m::rwx {PASST_DIR}; to keep it "
+            "fixed when libvirt starts another passt domain, install the libvirt hook: "
+            + HOST_SETUP
         )
-    effective = acl_effective_permissions(listing.stdout, VM_USER)
-    if effective is None:
-        return (
-            "%s has no ACL entry for %s, so passt cannot bind its socket there; %s"
-            % (
-                PASST_DIR,
-                VM_USER,
-                remedy,
-            )
-        )
-    if "w" not in effective:
-        return (
-            "%s gives %s only %s (the ACL mask cuts the entry down), so passt cannot "
-            "bind its socket there; %s" % (PASST_DIR, VM_USER, effective, remedy)
-        )
-    return None
 
 
 def check_libvirt_host() -> None:
-    """Raise YoError, naming the setup script, for the first thing the host lacks.
-
-    Cheap presence checks only: every command that talks to a box runs this.
-    """
-    setup = host_setup_hint()
-    if shutil.which("virsh") is None:
-        raise YoError("virsh not found — %s" % setup)
+    """Cheap presence checks only: every command that talks to a box runs this."""
+    proc.require_tool("virsh", HOST_SETUP)
     connect = virsh("uri", check=False)
     if connect.returncode != 0:
-        raise YoError(
-            "cannot connect to %s (%s) — %s"
-            % (LIBVIRT_URI, (connect.stderr or "").strip(), setup)
-        )
-    version = parse_daemon_version(virsh("version", "--daemon").stdout)
+        said = proc.what_it_said(connect)
+        raise YoError(f"cannot connect to {LIBVIRT_URI}{said} — {HOST_SETUP}")
+    version = daemon_version()
     if version < LIBVIRT_MIN_VERSION:
         raise YoError(
-            "the libvirt daemon %s is older than %s; passt needs the interface route "
-            "option (after an upgrade, restart virtqemud) — %s"
-            % (
-                ".".join(map(str, version)),
-                ".".join(map(str, LIBVIRT_MIN_VERSION)),
-                setup,
-            )
+            f"the libvirt daemon {'.'.join(map(str, version))} is older than "
+            f"{'.'.join(map(str, LIBVIRT_MIN_VERSION))}; passt needs the interface "
+            f"route option (after an upgrade, restart virtqemud) — {HOST_SETUP}"
         )
-    unit = proc.run(["systemctl", "is-active", HOST_UNIT])
-    if unit.stdout.strip() != "active":
+    unit = proc.run(["systemctl", "is-active", HOST_UNIT]).stdout.strip()
+    if unit != "active":
         raise YoError(
-            "%s is %s, so the host's firewall table for the box is not loaded — %s"
-            % (HOST_UNIT, unit.stdout.strip() or "not active", setup)
+            f"{HOST_UNIT} is {unit or 'not active'}, so the host's firewall table for "
+            f"the box is not loaded — {HOST_SETUP}"
         )
     vm_account()
     read_port_window()

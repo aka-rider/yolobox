@@ -1,29 +1,15 @@
-# The guest half of `yo`: one subcommand table over ssh, built as a
-# shellchecked package.
-{ pkgs, ... }:
-let
-  yoloboxGuest = pkgs.writeShellApplication {
-    name = "yolobox-guest";
-    # Deliberately no nodejs and no podman: runtimeInputs *prefixes* PATH, so
-    # either would shadow the agent's vendor-installed npm and the rootless
-    # podman wrapper the user tier must use.
-    runtimeInputs = [
-      pkgs.coreutils
-      pkgs.findutils
-      pkgs.gawk
-      pkgs.git
-      pkgs.curl
-      pkgs.dnsutils
-    ];
-    text = builtins.readFile ./guest/yolobox-guest.sh;
-  };
-in
+# The guest half of `yo`. Both accounts run it.
+{ config, lib, pkgs, ... }:
 {
-  # environment.systemPackages, not a user-scoped package: both accounts run
-  # subcommands from this helper (gc-machine as the operator, everything
-  # else as the agent).
-  environment.systemPackages = [ yoloboxGuest ];
-  # Reachable by name, so CI can build the package on its own: its check
-  # phase (shellcheck) runs only in a build.
-  system.build.yoloboxGuestScript = yoloboxGuest;
+  yolobox.scripts.yolobox-guest = {
+    src = ./guest/yolobox-guest.sh;
+    # No nodejs or podman: runtimeInputs prefix PATH and would shadow the agent's npm and the
+    # rootless podman wrapper.
+    runtimeInputs = with pkgs; [ coreutils findutils gawk gnugrep gnused git curl dnsutils ];
+  };
+  environment.systemPackages = [ config.yolobox.scripts.yolobox-guest ];
+
+  # Every script of the box, so CI builds them all: shellcheck runs only in a build.
+  system.build.yoloboxScripts =
+    pkgs.linkFarmFromDrvs "yolobox-scripts" (lib.attrValues config.yolobox.scripts);
 }

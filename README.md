@@ -1,61 +1,65 @@
 # yolobox
 
-A development sandbox for coding agents. It is one NixOS virtual machine, run by Lima on a Mac or by libvirt on a Linux PC. The agent works inside it as an account with no `sudo`. The VM mounts nothing from the host, and files move only through git and `yo cp`.
+A development sandbox for coding agents. It is one NixOS virtual machine, run by Lima on a Mac or by libvirt on a Linux PC. The agent works inside it as an account with no `sudo`.
+It protects you from an agent that runs `rm -rf ~`, from a malicious package it installs, and from slow builds caused by macOS scanning every write.
 
-It protects against:
+## What it promises
 
-- an agent that runs `rm -rf ~` or pipes a script from the internet into `sudo`
-- a supply chain attack in a package the agent installs
-- macOS `systempolicyd` scanning every build write, which makes builds slow
+- The VM mounts nothing from the host. Files move only through git and `yo cp`.
+- The VM reaches the internet, but not your computer or your local network, apart from DNS. A Linux host enforces this a second time, outside the VM.
+- The VM accepts ssh logins only from its host. An agent in one box cannot log in to another box and escape its VM.
+- The disk is encrypted. No key, passphrase or token is stored on disk by `yo`.
+- `yo cp` never copies `.git`, `.envrc`, `.vscode` and other paths that run code back to your computer.
 
-The VM reaches the internet, but not your computer or your local network.
+Your 1Password SSH agent is forwarded into every agent session. **Warning.** Never approve a 1Password prompt for `yolobox-disk` unless your own `yo up`, `yo bootstrap` or `yo disk-grow` is waiting for it. One approved signature is the disk passphrase.
 
 ## Prerequisites
 
 - [1Password](https://1password.com/) with its [SSH agent turned on](https://www.1password.dev/ssh)
-- the system's own Python, 3.9 or newer
-- git, ssh and fzf
-- [Herdr](https://herdr.dev/), which is optional but highly recommended
-- on a Mac: [Lima](https://lima-vm.io/)
-- on Linux: Fedora on x86_64 with KVM, plus libvirt, passt and `xorriso`
+- Python 3.9 or newer, git, ssh and fzf
+- [Herdr](https://herdr.dev/), optional but highly recommended
+- on a Mac, [Lima](https://lima-vm.io/)
+- on Linux, Fedora on x86_64 with KVM. Run `sudo bash linux/host-setup.sh` from a checkout once per host. It installs libvirt, passt and `xorriso` and sets up the host.
 
-On Linux, a helper script installs libvirt, passt and `xorriso` and sets up the host. Run it once per host, from a checkout of this repo:
+In 1Password, create an Ed25519 `SSH Key` item named `yolobox-disk`, the key to the VM's disk. On Linux, and on a device that attaches to a remote box, also create `yolobox-operator`, which `yo` logs in with. Put them in a vault that the SSH agent serves.
 
-```bash
-sudo bash linux/host-setup.sh
-```
-
-In 1Password, create an `SSH Key` item of type Ed25519 named `yolobox-disk`. It is the key to the VM's encrypted disk. On Linux, also create an Ed25519 `SSH Key` item named `yolobox-operator`, which `yo` logs in to the VM with. Put both items in a vault that the 1Password SSH agent serves.
-
-**Caution.** The disk has no recovery key. If you lose the `yolobox-disk` item, you lose the virtual machine.
+**Caution.** The disk has no recovery key. If you lose `yolobox-disk`, you lose the virtual machine.
 
 ## Install
 
-### Homebrew
+With Homebrew, on a Mac:
 
 ```bash
-brew install aka-rider/tap/yolobox                    # Mac
+brew install aka-rider/tap/yolobox
 ```
 
-### Nix
-
-On an Apple silicon Mac or on Linux:
+With Nix, on an Apple silicon Mac or on Linux:
 
 ```bash
 nix profile install github:aka-rider/yolobox/v<version>
 ```
 
-## Create or recreate the VM
+### Upgrading to this version
+
+Run the OLD `yo down` before the first `yo up` of the new version. The new version does not recognise an AWS broker that the old one started, so `yo destroy` would not stop it. Then move the box over, without destroying it:
+
+```bash
+yo up && yo bootstrap
+```
+
+## First run
 
 ```bash
 yo bootstrap [--cpus <N>] [--memory <GiB>] [--disk <GiB>]
 ```
 
-Without flags, the VM gets 16 GiB of memory, a 100 GiB disk, and one CPU fewer than the host has, at most 4. The minimum is 4 GiB of memory and a 40 GiB disk.
+Without flags, a new VM gets 16 GiB of memory, a 100 GiB disk, and one CPU fewer than the host has, at most 4. The minimum is 4 GiB of memory and a 40 GiB disk.
 
-The first bootstrap encrypts the disk in place. On a large disk that can take many minutes.
+The first bootstrap encrypts the disk in place, which can take many minutes on a large disk. Do not stop the VM or the host meanwhile. 1Password asks you to approve the key.
 
-When `yo bootstrap` runs in a terminal, it offers to add this line to the top of `~/.ssh/config`. Accept it. Herdr, VS Code and Zed find the VM through it, and `yo code` and `yo zed` refuse to run without it:
+A `yo` run from a checkout has no release to build, so give it one with `--version` (a release such as `1.7.2`, a branch, or `github:OWNER/REPO/REF`).
+
+`yo bootstrap` offers to add this line to the top of `~/.ssh/config`. Accept it. Herdr, VS Code and Zed find the VM through it, and `yo code` and `yo zed` refuse to run without it:
 
 ```
 Include ~/.local/state/yolobox/instances/*/user.ssh.config ~/.lima/*/user.ssh.config
@@ -63,42 +67,29 @@ Include ~/.local/state/yolobox/instances/*/user.ssh.config ~/.lima/*/user.ssh.co
 
 ## Daily use
 
-The VM has two accounts.
+The VM has two accounts. `agent` has no `sudo` and runs your coding agents. The operator has your host account's name and `sudo`, and is for maintenance and troubleshooting.
 
-### As the agent
-
-`agent` is a restricted account without `sudo` made for running coding agents.
-
-The author prefers to work with the VM through [Herdr](https://herdr.dev/). When `herdr` is on your `PATH`, `yo bootstrap` automatically adds the box to herdr's machine list.
-
-Without herdr, `yo enter` opens a shell as the agent.
-
-The VM accepts ssh logins only from your computer. If the agent could log in from anywhere else, an agent in one box could log in to any other yolobox and escape its VM.
-
-### As the operator
-
-The operator has your host account's name and `sudo`. You rarely need this account. It is for maintenance and troubleshooting. Run `yo ssh` to log in as the operator.
-
-### At a glance
+When `herdr` is on your `PATH`, `yo bootstrap` adds the box to herdr's machine list. Without herdr, `yo enter` opens a shell as the agent.
 
 | Command | What it does |
 |---|---|
-| `yo enter [proj]` | a shell as the agent, in the mirror of your current directory or in a project |
-| `yo ssh [cmd...]` | a shell or one command as the operator, for maintenance |
+| `yo up [--memory GiB] [--cpus N] [--disk GiB]` | start and unlock the VM. A stopped box first takes the size asked for. A new disk size boots it twice |
+| `yo down` | stop the VM |
+| `yo bootstrap [--version REF]` | create or rebuild the VM from a release or branch |
+| `yo status` | describe the VM. Exits 1 when a check warns |
+| `yo enter [proj]` | a shell as the agent, in the twin of your current directory or in a project |
+| `yo ssh [cmd...]` | a shell or one command as the operator |
 | `yo code [proj]`, `yo zed [proj]` | VS Code Remote-SSH or Zed, as the agent |
 | `yo cp SRC... DST` | copy like `scp`. A leading `:` marks a path in the VM |
-| `yo up [--memory GiB] [--cpus N] [--disk GiB]` | start and unlock the VM. A stopped box first takes the memory and CPU count asked for, and grows to the disk asked for (it boots twice). Each start prints the box's RAM, CPUs and disk used/max |
-| `yo down` | stop the VM |
-| `yo status` | describe the VM. Exits 1 when any check warns |
-| `yo gc [--deep] [--yes]` | report disk usage. `--yes` reclaims caches, Go's included. `--deep --yes` also removes build output (`node_modules`, `.venv`, cargo's `target`, `go clean`) and unused podman images |
-| `yo disk-grow <GiB>` | grow the disk |
-| `yo port <guest-port>` | Linux hosts only: open a VM port on the host's `127.0.0.1` |
-| `yo aws-check` | check every allow-listed AWS profile from inside the VM |
-| `yo destroy [--yes]` | list the VM and everything on it, or delete them with `--yes` |
+| `yo gc [--deep] [--yes]` | report disk usage. `--yes` reclaims caches. `--deep --yes` also removes git-ignored build output that has its manifest beside it, and unused podman images |
+| `yo disk-grow <GiB>` | grow the disk. Disks never shrink |
+| `yo port <guest-port>` | Linux only: open a VM port on the host's `127.0.0.1`. A Mac mirrors ports by itself |
+| `yo aws-check` | check every allowed AWS profile from inside the VM |
+| `yo destroy [--yes]` | list what it would delete, or delete the VM and everything on it with `--yes` |
 | `yo -m <NAME> <command>` | drive a second machine instead of the default `yolobox` |
 | `yo -m ssh://[user@]host[:port] up` | attach this device to a box that runs on another host |
 
-Run `yo help <command>` or `yo <command> --help` for details.
+`yo help <command>` or `yo <command> --help` gives details, and `yo --version` the version.
 
 ## A box on another host
 
@@ -106,36 +97,37 @@ Run `yo help <command>` or `yo <command> --help` for details.
 yo -m ssh://[user@]hostname[:port] up
 ```
 
-## Devbox
+The box keeps running on its own host. The host name must be a DNS name, and its first label (without a leading `yolobox-`) becomes the machine name, so later commands are `yo -m <name> ...`. A box as built admits logins only from its own host, so its `/etc/yolobox/local.nix` must first open a way in, for example a mesh VPN. It must also accept your `yolobox-operator` key, as a box on a Linux host does.
 
-The author prefers to manage development tools with [devbox](https://www.jetify.com/devbox), which gives each project a reproducible environment. The VM has devbox installed.
+The first attach prints the fingerprint of each host key it pins. Compare it with `ssh-keygen -lf /etc/ssh/ssh_host_<type>_key.pub` on the box. If an attach fails, run the same `yo up` again, or `yo -m <name> destroy --yes` to forget the box.
 
-```bash
-cd ~/code/[proj]
-devbox init
-devbox add <go|python|nodejs>
-devbox shell
-```
+`down`, `bootstrap`, `disk-grow`, `port` and `status` run on the box's own host: `ssh -A HOST yo -m INSTANCE <command>`. A host without 1Password uses the agent you forward with `ssh -A`.
 
-Devbox also lets you keep several versions of one tool without conflicts, such as Python 3.14 and Python 3.9.
+## Secrets and AWS
 
-## Secrets
-
-1Password's SSH agent and the AWS credentials reach the VM over reverse unix sockets.
-
-For AWS, log in on the host and pick the profile per process in the VM. `yo` allows every SSO profile in the host's `~/.aws/config` that names a `region`:
+1Password's SSH agent and AWS credentials reach the VM over reverse unix sockets. For AWS, log in on the host and pick the profile per process in the VM. `yo` allows every SSO profile in the host's `~/.aws/config` that names a `region`, and the host needs the `aws` CLI:
 
 ```bash
 aws sso login --profile <profile>                             # on the host
 AWS_PROFILE=<profile> aws sts get-caller-identity             # in the VM
 ```
 
-Avoid long-lived credentials. For example, give the `gh` CLI a scoped token. Try not to store unencrypted credentials on the VM's disk.
+Avoid long-lived credentials. For example, give the `gh` CLI a scoped token.
 
 ## Make it yours
 
-Put extra packages or settings in `/etc/yolobox/local.nix` inside the VM. The file is a NixOS module. Then rebuild as the operator (`yo ssh`) with `yolobox-guest rebuild switch`.
+Put extra packages or settings in `/etc/yolobox/local.nix` inside the VM. The file is a NixOS module. Then rebuild as the operator (`yo ssh`) with `yolobox-guest rebuild switch`. Set `yolobox.swapSizeMiB` to size the swapfile (16384 by default, 0 means none).
 
-Set `yolobox.swapSizeMiB` to change the swapfile. It is 16384 by default, and 0 means no swapfile.
+The VM has [devbox](https://www.jetify.com/devbox) for per-project tools: `devbox init`, `devbox add python`, `devbox shell`.
 
-When in doubt, ask your agent.
+## Troubleshooting
+
+Start with `yo status`, which names what is wrong and the command that fixes it.
+
+- **A forward or the AWS broker is down** (after the host slept, for example): run `yo up`. Any `yo ssh`, `enter`, `cp`, `code` or `zed` also restores them.
+- **The box waits for its passphrase** after a reboot: run `yo up`.
+- **The disk is full:** `yo gc`, then `yo gc --yes`. To get more room, `yo disk-grow <GiB>`.
+- **Size flags are refused:** run `yo down` first, since they apply only to a stopped box.
+- **`limactl stop` hangs** on a Mac: `yo down` prints the way out. Do not force a box off while it may be encrypting its disk.
+- **ssh says the host key changed:** find out why first. If the change is expected, delete `known_hosts` in the box's directory (`~/.lima/<name>` or `~/.local/state/yolobox/instances/<name>`), then run `yo up`.
+- **The box is beyond repair:** `yo destroy --yes && yo bootstrap`. This deletes everything on it.

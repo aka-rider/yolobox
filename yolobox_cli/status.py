@@ -1,490 +1,216 @@
-"""yo status: the per-component checks and the exit code."""
+"""yo status: the box's state, the checks of the guest, forwards and broker."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import shutil
-import subprocess
-from typing import Callable, List, Mapping, Optional, Tuple, TypeVar
+from typing import Dict, Iterator, NamedTuple, Optional, Tuple
 
-from . import (
-    aws,
-    common,
-    config,
-    forwards,
-    guest,
-    proc,
-    release,
-    sshx,
-    state,
-    ui,
-    unlock,
-    vm,
-)
-from .config import (
-    EGRESS_UNIT,
-    LUKS_DEVICE,
-    MIB,
-    NETWORK_READY_UNIT,
-    PROXY_UNITS,
-)
+from . import aws, config, lifecycle, proc, release, sshx, state, ui
+from .common import FACTS
+from .config import GIB, HELPER, LUKS_DEVICE
+from .lifecycle import DISK_FSTYPE_LUKS, DISK_FSTYPE_PLAIN, State
 from .sshx import OPERATOR
-from .ui import Report, StatusLine, YoError
-from .unlock import BootStage, Endpoint
-
-Read = TypeVar("Read")
+from .ui import YoError
 
 
-def driver_lines(
-    what: str, read: Callable[[], Read], lines_of: Callable[[Read], List[StatusLine]]
-) -> List[StatusLine]:
-    """The report's lines from one read of the host driver: what `lines_of`
-    makes of the value, or one warning naming `what` could not be read. Every
-    driver read `yo status` makes goes through here, so a host tool that fails
-    (virsh, getfacl, limactl) costs the report one line, never the rest of it."""
-    try:
-        value = read()
-    except YoError as failure:
-        return [
-            StatusLine(
-                "%s: WARNING cannot read %s: %s"
-                % (state.driver().name, what, failure.message),
-                True,
-            )
-        ]
-    return lines_of(value)
+class Report:
+    """The lines of the report, and whether one of them was a warning."""
+
+    failed = False
+
+    def warn(self, line: str) -> None:
+        self.failed = True
+        ui.out(line)
+
+    @contextlib.contextmanager
+    def reading(self, what: str) -> Iterator[None]:
+        """A failing tool costs one line, never the rest of the report."""
+        try:
+            yield
+        except YoError as failure:
+            self.warn(f"{what}: WARNING cannot read it: {failure.message}")
 
 
-def guest_field(text: str, key: str) -> str:
-    fields = dict(line.split("=", 1) for line in text.splitlines() if "=" in line)
-    return fields.get(key, "")
+class Check(NamedTuple):
+    """One word of the guest's report: where it shows, what it should be, and what
+    each other word it can be asks of the operator."""
+
+    label: str
+    good: str
+    bad: Dict[str, str]
 
 
-class GuestStatus:
-    """The KEY=value block `yolobox-guest status` printed. Every read records a
-    key the block lacks, or answers outside the words asked for, in `problems`,
-    and `yo status` warns once per entry."""
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-        self.problems: List[str] = []
-
-    def value(self, key: str) -> str:
-        """The key's value as one printable line; "" (and a problem) when missing."""
-        value = guest_field(self.text, key)
-        if not value:
-            self.problems.append("%s not reported" % key)
-        return ui.shown(value)
-
-    def word(self, key: str, *words: str) -> str:
-        """The key's value when it is one of `words`, else "" and a problem."""
-        value = guest_field(self.text, key)
-        if value in words:
-            return value
-        if value:
-            self.problems.append(
-                "%s answered '%s', not %s" % (key, ui.shown(value), " or ".join(words))
-            )
-        else:
-            self.problems.append("%s not reported" % key)
-        return ""
-
-
-# The unit that loads the egress table. It has no ExecStop, so any state but
-# active means the table was never loaded this boot, or a switch failed to.
-def egress_line(active_state: str) -> StatusLine:
-    if active_state == "active":
-        return StatusLine("egress: active")
-    return StatusLine(
-        "egress: WARNING %s.service %s" % (EGRESS_UNIT, active_state), True
+def guest_checks() -> Dict[str, Check]:
+    """The check of each key of `yolobox-guest status`."""
+    unproxied = {"inactive": f"restore it with: {state.yo_cmd('up')}"}
+    # The guest's proxies of the forwarded sockets.
+    proxies = {
+        f"{FACTS[unit]}.socket": Check(
+            f"proxy: {FACTS[unit]}.socket", "active", unproxied
+        )
+        for unit in ("op_agent_proxy_unit", "aws_broker_proxy_unit")
+    }
+    rebuild = f"NOT encrypted; rebuild and reboot: {state.box_cmd('bootstrap')}"
+    vpn = "a VPN on the host likely owns its default route"
+    # A full root disk keeps dhcpcd from writing resolv.conf.
+    free = f"name resolution can fail; free space with: {state.yo_cmd('gc', '--yes')}"
+    reclaim = (
+        f"reclaim with: {state.yo_cmd('gc', '--deep', '--yes')}, or raise the ceiling "
+        f"with: {state.box_cmd('disk-grow', '<GiB>')}"
     )
-
-
-# The unit that drops the network-ready flag fails when the DHCP lease brought
-# no nameserver; its journal holds the lease it saw.
-def network_ready_line(active_state: str) -> StatusLine:
-    if active_state == "active":
-        return StatusLine("network-ready: active")
-    return StatusLine(
-        "network-ready: WARNING %s.service %s, so the guest may resolve no name; "
-        "its journal says why: %s"
-        % (
-            NETWORK_READY_UNIT,
-            active_state,
-            state.yo_cmd("ssh", "journalctl", "-u", NETWORK_READY_UNIT),
+    return {
+        **proxies,
+        "egress": Check(f"egress: {FACTS['egress_unit']}.service", "active", {}),
+        "fstype": Check(
+            f"disk: {LUKS_DEVICE}", DISK_FSTYPE_LUKS, {DISK_FSTYPE_PLAIN: rebuild}
         ),
-        True,
-    )
+        "internet": Check("network: the internet", "ok", {"dead": vpn}),
+        "dns": Check(
+            "network: DNS", "ok", {"dead": "check the host's VPN or DNS filter"}
+        ),
+        "rootdisk": Check("network: the guest's root disk", "ok", {"full": free}),
+        "rootfs_full": Check("disk: guest / is nearly full", "no", {"yes": reclaim}),
+    }
 
 
-def proxy_line(unit: str, active_state: str) -> StatusLine:
-    """A proxy socket in any state but inactive, as the guest's block said."""
-    return StatusLine(
-        "proxy: %s.socket is %s" % (unit, active_state), active_state != "active"
-    )
+def report_guest(report: Report, fields: Dict[str, str]) -> None:
+    for key, check in guest_checks().items():
+        word = fields.get(key, "")
+        if word == check.good:
+            ui.out(f"{check.label}: {word}")
+        elif word in check.bad:
+            report.warn(f"{check.label}: WARNING {word} — {check.bad[word]}")
+        elif word:
+            known = " nor ".join([check.good, *check.bad])
+            report.warn(f"{check.label}: WARNING '{ui.shown(word)}', neither {known}")
+        else:
+            report.warn(f"{check.label}: WARNING {key} not reported")
+    if fields.get("rootfs"):
+        ui.out(f"disk: guest {ui.shown(fields['rootfs'])}")
+    else:
+        report.warn("disk: WARNING rootfs not reported")
 
 
-def inactive_proxy_line(
-    unit: str, path_load: subprocess.CompletedProcess
-) -> StatusLine:
-    """The box starts a proxy socket by itself once the forward it proxies
-    exists, through the path unit of the same name, so one that stays
-    inactive has no forward, or is on a box built before the path unit.
-    `path_load` is what forwards.path_unit_load said of that path unit."""
-    return StatusLine(
-        "proxy: %s.socket is inactive — %s"
-        % (unit, forwards.down_proxy_remedy(unit, path_load)),
-        True,
-    )
-
-
-def fstype_line(fstype: str) -> StatusLine:
-    if fstype == vm.DISK_FSTYPE_LUKS:
-        return StatusLine("disk: %s is %s" % (LUKS_DEVICE, fstype))
-    if fstype == vm.DISK_FSTYPE_PLAIN:
-        return StatusLine(
-            "disk: %s is %s — NOT encrypted; rebuild and reboot: %s"
-            % (LUKS_DEVICE, fstype, state.box_cmd("bootstrap")),
-            True,
-        )
-    return StatusLine(
-        "disk: %s is '%s', neither %s nor %s"
-        % (LUKS_DEVICE, ui.shown(fstype), vm.DISK_FSTYPE_LUKS, vm.DISK_FSTYPE_PLAIN),
-        True,
-    )
-
-
-def network_line(internet_ok: bool, dns_ok: bool, rootdisk_full: bool) -> StatusLine:
-    if rootdisk_full:
-        # A full root disk leaves dhcpcd unable to write resolv.conf, which
-        # looks like a dead network or a VPN; name the real cause instead.
-        return StatusLine(
-            "network: WARNING the guest's root disk is full, so name resolution "
-            "can fail (dhcpcd cannot write resolv.conf); the probes saw egress %s "
-            "and DNS %s — free space with `%s`"
-            % (
-                "ok" if internet_ok else "dead",
-                "ok" if dns_ok else "dead",
-                state.yo_cmd("gc", "--yes"),
-            ),
-            True,
-        )
-    if internet_ok and dns_ok:
-        return StatusLine("network: ok")
-    if dns_ok:
-        return StatusLine(
-            "network: WARNING guest egress is dead while the box resolves names — "
-            "a VPN on the host likely owns its default route",
-            True,
-        )
-    if internet_ok:
-        return StatusLine(
-            "network: WARNING the box resolves no name while egress works — "
-            "check the host's VPN or DNS filter",
-            True,
-        )
-    return StatusLine(
-        "network: WARNING the guest reaches neither the internet nor name resolution — "
-        "check %s's %s line and the host's VPN"
-        % (state.box_cmd("status"), state.driver().name),
-        True,
-    )
-
-
-def inactive_proxies(status: GuestStatus) -> List[str]:
-    """The proxies whose socket the guest's block says is inactive."""
-    return [
-        unit
-        for unit in PROXY_UNITS
-        if guest_field(status.text, unit + ".socket") == "inactive"
-    ]
-
-
-def guest_lines(
-    status: GuestStatus, path_loads: Mapping[str, subprocess.CompletedProcess]
-) -> List[StatusLine]:
-    """Every line made from the guest's block, then one warning per key it
-    lacked or answered badly. `path_loads` holds forwards.path_unit_load of
-    each inactive proxy (inactive_proxies), and of no other."""
-    lines: List[StatusLine] = []
-    for unit in PROXY_UNITS:
-        active_state = status.value(unit + ".socket")
-        if active_state == "inactive":
-            lines.append(inactive_proxy_line(unit, path_loads[unit]))
-        elif active_state:
-            lines.append(proxy_line(unit, active_state))
-    for key, line_of in (
-        ("egress", egress_line),
-        ("network_ready", network_ready_line),
-        ("fstype", fstype_line),
-    ):
-        value = status.value(key)
-        if value:
-            lines.append(line_of(value))
-    internet = status.word("internet", "ok", "dead")
-    dns = status.word("dns", "ok", "dead")
-    rootdisk = status.word("rootdisk", "ok", "full")
-    if internet and dns and rootdisk:
-        lines.append(network_line(internet == "ok", dns == "ok", rootdisk == "full"))
-    rootfs = status.value("rootfs")
-    if rootfs:
-        lines.append(StatusLine("disk: guest %s" % rootfs))
-    if status.word("rootfs_full", "yes", "no") == "yes":
-        lines.append(
-            StatusLine(
-                "disk: WARNING guest / is nearly full — reclaim with: %s, "
-                "or raise the ceiling with: %s"
-                % (
-                    state.yo_cmd("gc", "--deep", "--yes"),
-                    state.box_cmd("disk-grow", "<GiB>"),
-                ),
-                True,
-            )
-        )
-    lines += [
-        StatusLine("status: WARNING %s" % problem, True) for problem in status.problems
-    ]
-    return lines
-
-
-def forward_line(name: str, forward: forwards.ReverseForward) -> StatusLine:
-    """How a guest forward stands: up (with a notice when its probe has one), or
-    down with what its probe said and the command that declares it again, or
-    not checked when the probe's login could not reach the box."""
+def report_forward(report: Report, name: str, forward: sshx.Forward) -> None:
+    """A guest forward's state: up, down with its probe's words, or not checked."""
     try:
-        verdict = forwards.judge_forward(forward)
+        problem = sshx.forward_problem(forward)
     except sshx.Unreachable as lost:
-        return StatusLine(
-            "%s: guest forward not checked — %s" % (name, lost.message), True
-        )
-    if verdict.failure is not None:
-        return StatusLine(
-            "%s: guest forward is down (%s) — restore it with: %s"
-            % (name, verdict.failure, state.yo_cmd("up")),
-            True,
-        )
-    if verdict.notice is not None:
-        return StatusLine("%s: %s" % (name, verdict.notice))
-    return StatusLine("%s: guest forward is up" % name)
+        report.warn(f"{name}: guest forward not checked — {lost.message}")
+        return
+    if problem is None:
+        ui.out(f"{name}: guest forward is up")
+    else:
+        fix = f"restore it with: {state.yo_cmd('up')}"
+        report.warn(f"{name}: guest forward is down ({problem}) — {fix}")
 
 
 def status_guest(report: Report) -> None:
-    """The guest's side of the report, from one `yolobox-guest status` as the
-    operator and the agent's probe of the 1Password forward. The probe is
-    made first and printed after the helper's own header: a box whose helper
-    fails still says whether its forward is up."""
-    op = forwards.op_forward()
-    forward = (
-        StatusLine("1password: not forwarded from this host, which has none")
-        if op is None
-        else forward_line("1password", op)
-    )
-    completed = guest.guest_helper(OPERATOR, "status")
+    """The guest's side of the report."""
+    op, rebuild = sshx.op_forward(), state.box_cmd("bootstrap")
+    if op is None:
+        ui.out("1password: not forwarded from this host, which has none")
+    else:
+        report_forward(report, "1password", op)
+    completed = sshx.on_box(OPERATOR, [HELPER, "status"])
     if completed.returncode != 0:
-        # A bootstrapped box whose helper fails: a box built by another yo may
-        # lack the subcommand, and the one remedy is a bootstrap.
+        # A box built by another yo may lack the subcommand.
         report.warn(
-            "yolobox: %s; run %s"
-            % (
-                proc.failed_message(
-                    "%s status" % config.HELPER,
-                    completed.returncode,
-                    proc.failure_detail(completed),
-                    "on the box",
-                ),
-                state.box_cmd("bootstrap"),
-            )
+            f"yolobox: {HELPER} status exited {completed.returncode} on the box"
+            f"{proc.what_it_said(completed)}; run {rebuild}"
         )
-        report.emit(forward)
         return
-    status = GuestStatus(completed.stdout)
-    guest_version = status.value("version")
-    ui.out(
-        "yolobox: host yo %s, box built by %s from %s"
-        % (
-            config.YO_VERSION,
-            guest_version or "nothing readable",
-            status.value("flake_ref") or "an unreadable ref",
-        )
+    lines = completed.stdout.splitlines()
+    fields = dict(line.split("=", 1) for line in lines if "=" in line)
+    built_by = ui.shown(fields.get("version", "")) or "nothing readable"
+    source = ui.shown(fields.get("flake_ref", "")) or "an unreadable ref"
+    line = (
+        f"yolobox: host yo {config.YO_VERSION}, box built by {built_by} from {source}"
     )
-    if guest_version:
-        drift = release.version_drift(config.YO_VERSION, guest_version)
-        if drift:
-            report.warn(drift)
-
-    report.emit(forward)
-    path_loads = {
-        unit: forwards.path_unit_load(unit) for unit in inactive_proxies(status)
-    }
-    for line in guest_lines(status, path_loads):
-        report.emit(line)
+    if not fields.get("flake_ref"):
+        report.warn(f"{line} — run {rebuild}")
+    # An unreleased yo has no version to compare.
+    elif config.YO_VERSION in (release.UNRELEASED, built_by):
+        ui.out(line)
+    else:
+        report.warn(f"{line} — the versions differ: run {rebuild}")
+    report_guest(report, fields)
 
 
-def disk_image_lines(image: Optional[Tuple[str, int]]) -> List[StatusLine]:
-    if image is None:
-        return []
-    label, image_kib = image
-    return [
-        StatusLine(
-            "disk: image %s allocates %dGiB on this host" % (label, image_kib // MIB)
-        )
-    ]
-
-
-def aws_lines(unchecked: Optional[str]) -> List[StatusLine]:
-    """The aws lines; `unchecked` says why the guest forward is not probed
-    (None: it is)."""
-    disabled = StatusLine(
-        "aws: disabled (no 'aws' CLI or no SSO profiles in %s)"
-        % state.tilde(aws.aws_config_path())
-    )
-    if shutil.which("aws") is None:
-        return [disabled]
-    try:
+def report_aws(report: Report, unchecked: Optional[str]) -> None:
+    """`unchecked` says why the guest forward is not probed (None: it is)."""
+    allowed = None
+    if shutil.which("aws") is not None:
         allowed = aws.aws_allowlist()
-    except YoError as failure:
-        return [StatusLine("aws: config unreadable: %s" % failure.message, True)]
     if not allowed:
-        return [disabled]
+        config_path = state.tilde(aws.aws_config_path())
+        ui.out(f"aws: disabled (no 'aws' CLI or no SSO profiles in {config_path})")
+        return
     if unchecked is not None:
-        return [StatusLine("aws: guest forward not checked (%s)" % unchecked)]
-
-    return [forward_line("aws", forwards.aws_broker_forward())] + driver_lines(
-        "the pid the broker watches",
-        state.driver().keepalive_pid,
-        broker_lines,
-    )
-
-
-def broker_lines(pid: Optional[int]) -> List[StatusLine]:
-    """The broker's line against `pid`, the one it should be watching (None: the
-    host has no such process now)."""
-    keepalive = state.driver().hints.keepalive_name
-    try:
-        health = aws.aws_broker_health()
-    except YoError as failure:
-        return [StatusLine("aws: broker unhealthy: %s" % failure.message, True)]
-    if health is None:
-        return [
-            StatusLine(
-                "aws: no broker listens on this host's %s"
-                % state.aws_broker_ctl_sock(),
-                True,
-            )
-        ]
-    watched = health.get("watch_pid")
-    if pid is None:
-        return [
-            StatusLine(
-                "aws: broker running but %s has no %s pid now (it watches pid %s)"
-                % (state.box.name, keepalive, watched),
-                True,
-            )
-        ]
-    if aws.checked_pid(watched) == pid:
-        return [
-            StatusLine("aws: broker healthy (watching %s pid %s)" % (keepalive, pid))
-        ]
-    return [
-        StatusLine(
-            "aws: broker running but stale (watching pid %s, current %s pid %s)"
-            % (watched, keepalive, pid),
-            True,
-        )
-    ]
-
-
-def initrd_disk_line(ask_pending: bool) -> str:
-    """The `disk:` line of a box that answers in its initrd."""
-    if ask_pending:
-        return "disk: locked — %s; %s" % (
-            unlock.waiting_in_initrd(),
-            state.box_cmd("up"),
-        )
-    return (
-        "disk: locked — %s is in its initrd with no passphrase ask pending: "
-        "encrypting its disk in place, or stuck; do not stop it, finish the boot "
-        "with: %s" % (state.box.name, state.box_cmd("up"))
-    )
-
-
-def status_boot_stage(report: Report) -> bool:
-    """Report which sshd answers, and whether the VM is reachable as the
-    operator. The stage is read off the banner and the unpinned channel: a box
-    locked in its initrd answers with a per-boot host key that a pinned probe
-    would warn about. Root is asked only under the box lock, so a box in its
-    initrd is looked inside only while no other yo acts on it."""
-    endpoint = state.driver().ssh_facts()
-    banner = unlock.endpoint_kind(endpoint.address)
-    if banner.kind is Endpoint.UNKNOWN:
-        report.warn(
-            "vm: %s" % unlock.unknown_banner_error(banner, endpoint.address).message
-        )
-        return False
-    if banner.kind is not Endpoint.INITRD:
-        return report_stage(report, unlock.operator_stage(endpoint, banner))
-    try:
-        with state.box_lock(wait=False) as held:
-            stage = unlock.boot_stage(held)
-            reachable = report_stage(report, stage)
-            if stage.kind is BootStage.INITRD:
-                gate = unlock.require_initrd(held)
-                ui.out(initrd_disk_line(unlock.initrd_ask_pending(gate)))
-            return reachable
-    except common.LockBusy:
-        report.warn(
-            "vm: %s is in its initrd, and another yo is acting on it (an up may "
-            "be unlocking it), so yo does not look inside; run %s again when "
-            "that command is done" % (state.box.name, state.box_cmd("status"))
-        )
-        return False
-
-
-def report_stage(report: Report, stage: unlock.Stage) -> bool:
-    """Whether the VM is reachable as the operator; a warning when it is not."""
-    if stage.kind is BootStage.STAGE2:
-        return True
-    if stage.kind is BootStage.UNKNOWN:
-        report.warn("vm: %s" % unlock.unknown_stage_message(stage))
+        ui.out(f"aws: guest forward not checked ({unchecked})")
+        return
+    report_forward(report, "aws", sshx.aws_broker_forward())
+    # The broker must watch the process that keeps the box's forwards up.
+    keepalive, pid = state.driver().keepalive_name, state.driver().keepalive_pid()
+    broker = aws.observed_broker()
+    if broker is None:
+        sock = state.in_instance(state.AWS_BROKER_SOCK)
+        report.warn(f"aws: no broker listens on this host's {sock}")
+    elif broker.watch_pid == pid:
+        ui.out(f"aws: broker healthy (watching {keepalive} pid {pid})")
     else:
         report.warn(
-            "vm: unreachable%s — is it up? start it with: %s"
-            % (unlock.stage_said(stage), state.box_cmd("up"))
+            f"aws: broker running but stale (watching pid {broker.watch_pid}, "
+            f"{state.box.name}'s {keepalive} now has {f'pid {pid}' if pid else 'none'})"
         )
-    return False
+
+
+def observed() -> lifecycle.Seen:
+    """The box's state. Only a look inside an initrd needs the lock, which creates
+    the box's directories."""
+    seen = lifecycle.observe(None)
+    if seen.state is State.BUSY:
+        with contextlib.suppress(state.BoxBusy), state.box_lock(wait=False) as held:
+            return lifecycle.observe(held)
+    return seen
+
+
+def report_box(report: Report) -> Optional[str]:
+    """The box and its guest; why no forward of it can be probed, or None."""
+    # Every guest probe fails alike on a VM that is down, so say it once.
+    seen = observed()
+    if seen.state is not State.UP:
+        report.warn(f"vm: {seen.message}")
+        return "VM unreachable"
+    try:
+        if not sshx.bootstrapped():
+            report.warn(f"yolobox: {sshx.not_bootstrapped_message()}")
+            return "not bootstrapped"
+        agent_problem = sshx.broken_agent_login()
+        if agent_problem is not None:
+            report.warn(f"agent: login fails — {agent_problem}")
+        status_guest(report)
+    except sshx.Unreachable as lost:
+        report.warn(f"vm: lost while probing — {lost.message}")
+        return "VM unreachable"
+    return None
 
 
 def cmd_status(args: argparse.Namespace) -> None:
-    report = Report()
-    listing_failure = state.hypervisor().show_status()
-    if listing_failure is not None:
-        report.warn(listing_failure)
-
-    # Every guest probe below fails the same way on a VM that is down, so ask
-    # once and say it once instead of printing a warning per probe.
-    vm_reachable = status_boot_stage(report)
-    aws_unchecked: Optional[str] = None if vm_reachable else "VM unreachable"
-    if vm_reachable:
-        try:
-            if sshx.bootstrapped():
-                agent_problem = sshx.broken_agent_login()
-                if agent_problem is not None:
-                    report.warn("agent: login fails — %s" % agent_problem)
-                status_guest(report)
-            else:
-                report.warn("yolobox: %s" % sshx.not_bootstrapped_message())
-                aws_unchecked = "not bootstrapped"
-        except sshx.Unreachable as lost:
-            aws_unchecked = "VM unreachable"
-            report.warn("vm: lost while probing — %s" % lost.message)
-
-    for line in driver_lines(
-        "the disk image's size", state.hypervisor().disk_image, disk_image_lines
-    ):
-        report.emit(line)
-
-    for line in aws_lines(aws_unchecked):
-        report.emit(line)
-
-    if report.warnings:
+    report, box = Report(), state.hypervisor()
+    aws_unchecked: Optional[str] = "VM unreachable"
+    with report.reading(box.name):
+        proc.show(box.status_argv(), check=True)
+    with report.reading("vm"):
+        aws_unchecked = report_box(report)
+    with report.reading("disk"):
+        image: Optional[Tuple[str, int]] = box.disk_image()
+        if image is not None:
+            label, size = image
+            ui.out(f"disk: image {label} allocates {size // GIB}GiB on this host")
+    with report.reading("aws"):
+        report_aws(report, aws_unchecked)
+    if report.failed:
         raise YoError(None, code=1)

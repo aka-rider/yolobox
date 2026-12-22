@@ -1,58 +1,30 @@
-# Language-server wiring for the in-VM editors and harnesses.
-#
-# The design has one chokepoint: each project's devbox provides its language
-# servers (nixpkgs builds — Zed's own npm downloads are
-# glibc-linked and do not run on NixOS), and every consumer below launches
-# its server through `lspWrapper`, which runs it under `devbox run` when the
-# project has a devbox.json. There is no direnv: nothing loads a project's
-# environment on its own, so the server's launch command carries it.
+# Each project's devbox provides its language servers (there is no direnv, and Zed's npm
+# downloads do not run on NixOS), so every server is launched through `lspWrapper`.
 { pkgs, yolobox, ... }:
 let
-  inherit (yolobox) agentHomeTmpfiles;
-
-  # `lspWrapper <server> <args...>`: devbox supplies the server when the
-  # working directory is inside a devbox project, found by walking up from
-  # $PWD to the first devbox.json; otherwise the bare name must resolve on
-  # PATH. The server keeps the project's working directory, so devbox is
-  # pointed at the project with `-c` instead of a `cd`. stdout is the
-  # server's protocol stream, so package installation on a cold devbox runs
-  # first with its output sent to stderr; a failed install shows there and
-  # `devbox run` then fails visibly too.
+  # Runs the server under the nearest devbox.json, else from PATH. stdout is the protocol, so a
+  # cold `devbox install` writes to stderr first.
   lspWrapper = pkgs.writeShellScript "yolobox-lsp" ''
     dir=$PWD
     while [ ! -f "$dir/devbox.json" ]; do
-      if [ "$dir" = / ]; then
-        exec "$@"
-      fi
+      [ "$dir" != / ] || exec "$@"
       dir=$(dirname "$dir")
     done
     devbox install -c "$dir" >&2
     exec devbox run -c "$dir" -q -- "$@"
   '';
-  basedpyrightArgv = [ "basedpyright-langserver" "--stdio" ];
 in
 {
-  # Zed runs the server named here instead of looking for a bare binary. A
-  # server-side setting: the Mac's Zed settings are never consulted for
-  # remote projects.
+  # A server-side setting: the Mac's Zed settings are never consulted for remote projects.
   environment.etc."yolobox/lsp/zed-settings.json".text = builtins.toJSON {
-    # The box has no direnv, and nothing auto-loads project
-    # shell code; disabling the loader makes that true whatever is on PATH.
     load_direnv = "disabled";
-    lsp.basedpyright.binary = {
-      path = "${lspWrapper}";
-      arguments = basedpyrightArgv;
-    };
+    lsp.basedpyright.binary.path = "${lspWrapper}";
+    lsp.basedpyright.binary.arguments = [ "basedpyright-langserver" "--stdio" ];
   };
 
-  # claude-code and pi are absent from this module on purpose: their language
-  # servers are the user's dotfiles concern. The flake ships no pi LSP extension
-  # of its own, because a second one would register another `lsp_diagnostics`
-  # tool, and pi refuses to start on a tool-name conflict.
-  systemd.tmpfiles.rules = agentHomeTmpfiles {
+  # No pi LSP extension here: a second one registers `lsp_diagnostics` twice and pi won't start.
+  systemd.tmpfiles.rules = yolobox.agentHomeTmpfiles {
     dirs = [ ".config" ".config/zed" ];
-    links = [
-      { path = ".config/zed/settings.json"; argument = "/etc/yolobox/lsp/zed-settings.json"; }
-    ];
+    links = [ { path = ".config/zed/settings.json"; argument = "/etc/yolobox/lsp/zed-settings.json"; } ];
   };
 }

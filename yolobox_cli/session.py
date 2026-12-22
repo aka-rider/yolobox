@@ -9,141 +9,114 @@ import shutil
 import subprocess
 import sys
 import urllib.parse
-from typing import Optional
+from typing import List, Optional
 
-from . import common, forwards, guest, paths, proc, sshconfig, sshx, state, ui
-from .config import AGENT_HOME, AGENT_USER, LOOPBACK
+from . import aws, common, paths, proc, sshconfig, sshx, state, ui
+from .config import AGENT_HOME, AGENT_USER, HELPER, LOOPBACK
 from .sshx import AGENT, OPERATOR
 from .ui import YoError
 
 
-FZF_NO_MATCH = 1
-FZF_CANCELLED = 130
-
-
 def pick_project(query: str) -> str:
     proc.require_tool("fzf", "brew install fzf")
-    listing = guest.agent_paths("projects", check=False)
+    walk = sshx.on_box(AGENT, [HELPER, "projects"], binary=True)
+    if walk.returncode != 0:
+        if walk.stderr:
+            ui.err(ui.quoted_block(walk.stderr))
+        ui.err(
+            f"yo: the project walk could not read every directory under {AGENT_HOME} "
+            f"(find exit {walk.returncode}).\n    The list below is what was "
+            "readable; a project under an unreadable directory is missing from it."
+        )
     prefix = AGENT_HOME + "/"
     projects = sorted(
-        entry[len(prefix) :] for entry in listing if entry.startswith(prefix)
+        entry[len(prefix) :]
+        for entry in walk.stdout.decode("utf-8", "replace").split("\0")
+        if entry.startswith(prefix)
     )
     if not projects:
         raise YoError("no projects in the VM")
-    # fzf draws these names on the terminal, and a repo directory name is
-    # guest-controlled; do not depend on the installed fzf stripping controls.
-    projects = [common.sanitize(project) for project in projects]
+    # fzf draws these guest-controlled names on the terminal; do not depend on it
+    # stripping controls.
     picker = subprocess.run(
         ["fzf", "--read0", "--print0", "--select-1", "--exit-0", "--query=" + query],
-        input="\0".join(projects).encode(),
+        input="\0".join(map(common.sanitize, projects)).encode(),
         stdout=subprocess.PIPE,
     )
-    if picker.returncode == FZF_NO_MATCH:
-        ui.err("yo: no project matches '%s'" % query)
-        raise YoError(None, code=picker.returncode)
-    if picker.returncode == FZF_CANCELLED:
+    # fzf: 1 is no match, 130 cancelled.
+    if picker.returncode == 1:
+        ui.err(f"yo: no project matches '{query}'")
+    if picker.returncode in (1, 130):
         raise YoError(None, code=picker.returncode)
     if picker.returncode != 0:
-        raise YoError("fzf failed (exit %d)" % picker.returncode)
+        raise YoError(f"fzf failed (exit {picker.returncode})")
     choice = picker.stdout.decode("utf-8", "replace").rstrip("\0")
     return paths.guest_path(AGENT_HOME + "/" + choice)
 
 
 def target_dir(project: Optional[str]) -> str:
-    if project is not None:
-        return pick_project(project)
-    return paths.dir_for_cwd()
+    return paths.dir_for_cwd() if project is None else pick_project(project)
 
 
 def on_terminal() -> bool:
-    """Whether both ends are terminals: ssh -t on redirected output turns every newline into CRLF."""
+    """Both ends: ssh -t on redirected output turns every newline into CRLF."""
     return sys.stdin.isatty() and sys.stdout.isatty()
 
 
 def cmd_ssh(args: argparse.Namespace) -> None:
-    proc.exec_process(
-        sshx.interactive_argv(
-            OPERATOR,
-            sshx.forward_agent_opts() + (["-t"] if on_terminal() else []),
-            args.ssh_cmd,
-        )
-    )
+    options = sshx.forward_agent_opts() + (["-t"] if on_terminal() else [])
+    proc.exec_process(sshx.ssh_argv(OPERATOR, options, args.ssh_cmd))
 
 
 def cmd_enter(args: argparse.Namespace) -> None:
-    # enter exists to give an interactive shell; without a terminal ssh would
-    # print "Pseudo-terminal will not be allocated" and run it without a pty.
-    if not on_terminal():
-        raise YoError(
-            "enter opens an interactive shell, and stdin or stdout is not a terminal"
-        )
     sshx.require_agent_account()
     if os.environ.get("HERDR_ENV") == "1":
         ui.err(
             "yo: an agent started in this shell is invisible to herdr — "
             "run agents in a workspace on the yolobox herdr machine"
         )
-    target = target_dir(args.project)
-
-    proc.exec_process(
-        sshx.interactive_argv(
-            AGENT, ["-t"], [shlex.join(["cd", target]) + ' && exec "$SHELL" -l']
-        )
-    )
+    shell = shlex.join(["cd", target_dir(args.project)]) + ' && exec "$SHELL" -l'
+    proc.exec_process(sshx.ssh_argv(AGENT, ["-t"], [shell]))
 
 
-def editor_uri_path(guest_dir: str) -> str:
-    # The path goes into a URI: a space, "#" or "?" in a project name would
-    # otherwise end or split it.
-    return urllib.parse.quote(guest_dir, safe="/")
+def open_editor(command: List[str], url: str, project: Optional[str]) -> None:
+    """Exec the editor `command` on `url`, filled with the agent, the host and the
+    target directory."""
+    sshconfig.ensure_ssh_config_include(refuse=True)
+    sshx.require_agent_account()
+    # A space, "#" or "?" in a project name would end or split the URI.
+    path = urllib.parse.quote(target_dir(project), safe="/")
+    proc.exec_process([*command, url % (AGENT_USER, state.box.vm_host, path)])
 
 
 def cmd_code(args: argparse.Namespace) -> None:
-    code_cli = shutil.which("code")
-    if code_cli is None:
-        code_cli = (
-            "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
-        )
-    if not os.access(code_cli, os.X_OK):
-        raise YoError("VS Code CLI not found")
-    sshconfig.ensure_ssh_config_include(refuse=True)
-    sshx.require_agent_account()
-    target = target_dir(args.project)
-    proc.exec_process(
-        [
-            code_cli,
-            "--folder-uri",
-            "vscode-remote://ssh-remote+%s@%s%s"
-            % (AGENT_USER, state.box.vm_host, editor_uri_path(target)),
-        ]
+    code = shutil.which("code") or (
+        "/Applications/Visual Studio Code.app/Contents/Resources/app/bin/code"
     )
+    if not os.access(code, os.X_OK):
+        raise YoError("VS Code CLI not found")
+    url = "vscode-remote://ssh-remote+%s@%s%s"
+    open_editor([code, "--folder-uri"], url, args.project)
 
 
 def cmd_zed(args: argparse.Namespace) -> None:
     if shutil.which("zed") is None:
         raise YoError("zed CLI not found")
-    sshconfig.ensure_ssh_config_include(refuse=True)
-    sshx.require_agent_account()
-    target = target_dir(args.project)
-    proc.exec_process(
-        [
-            "zed",
-            "ssh://%s@%s%s" % (AGENT_USER, state.box.vm_host, editor_uri_path(target)),
-        ]
-    )
+    open_editor(["zed"], "ssh://%s@%s%s", args.project)
 
 
 def cmd_aws_check(args: argparse.Namespace) -> None:
     sshx.require_agent_account()
     sshx.operator_master()
-    if not forwards.vm_services():
+    if not aws.vm_services():
         raise YoError(
-            "AWS is disabled on this host (no 'aws' CLI, or no SSO profiles in ~/.aws/config) — nothing to check"
+            "AWS is disabled on this host (no 'aws' CLI, or no SSO profiles in "
+            "~/.aws/config) — nothing to check"
         )
-    completed = guest.guest_helper(AGENT, "aws-check", stream=True)
+    completed = sshx.on_box(AGENT, [HELPER, "aws-check"], stream=True)
     if completed.returncode != 0:
         raise YoError(None, code=completed.returncode)
 
 
 def cmd_port(args: argparse.Namespace) -> None:
-    ui.out("%s:%d" % (LOOPBACK, state.hypervisor().forward_port(args.guest_port)))
+    ui.out(f"{LOOPBACK}:{state.hypervisor().forward_port(args.guest_port)}")

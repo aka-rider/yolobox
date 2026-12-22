@@ -7,38 +7,26 @@ images:
     arch: "x86_64"
     digest: "sha512:cdf15475c6f799d3a355da50147fa81316e43e159b1b2e76eb21046f9fe8499770840ef876daaf85a2f5eb3a73445c4fa87d0337533fdf6f116d80c40806fbc9"
 
-# Apple's Virtualization.framework; the rosetta block below only applies to vz.
 vmType: vz
 
-# Keep the host's HTTP(S)_PROXY out of the guest: a proxy the VM cannot reach
-# would break every fetch the box makes.
+# A host proxy the VM cannot reach would break every fetch.
 propagateProxyEnv: false
 
 mounts: []
 
-# No cpus: yo passes --cpus when it creates the instance (default_cpus() in
-# yolobox_cli/driver.py), since a count that fits every Mac cannot be written here.
+# No cpus: yo passes --cpus.
 memory: 16GiB
 disk: 100GiB
 
-# The operator's uid in the guest. nix/base.nix declares the account with uid 501;
-# lima would otherwise create it with the Mac account's uid, and a Mac whose
-# uid is not 501 would get a box whose files disagree with its declared operator.
-# Lima reads this once, at creation.
+# nix/base.nix declares the operator with this uid. Read once, at creation.
 user:
   uid: 501
 
 ssh:
   localPort: 60022
-  # Lima would copy every ~/.ssh/*.pub into the guest's authorized keys. Only
-  # the key lima itself generates may enter the box.
+  # Only the key lima generates may enter the box.
   loadDotSSHPubKeys: false
-  # Lima picks vsock or TCP for 60022 once per start, when guest port 22 first
-  # answers. The initrd sshd that unlocks the disk only speaks TCP, so the
-  # choice must not depend on who answers first. A vsock peer also has no IP
-  # address, and the guest's sshd admits the operator only from 192.168.5.2
-  # (AllowUsers), so over vsock the operator is locked out. yo up refuses an
-  # instance without this pin.
+  # The initrd sshd speaks TCP only, and a vsock peer has no address for AllowUsers.
   overVsock: false
 
 vmOpts:
@@ -48,16 +36,9 @@ vmOpts:
       binfmt: true
 
 portForwards:
-  # Lima takes the first rule that matches a listener, so the order is:
-  # deny-list, dev-port range, catch-alls. Lima mirrors onto the host's
-  # 127.0.0.1 only. No socket is forwarded here: yo's own ssh master reverses
-  # 1Password's agent and the AWS broker into /run/yolobox-op once the box is
-  # bootstrapped, and the seed image has no such directory.
-
-  # The fixed OAuth callback ports of common CLIs are never mirrored: a guest
-  # listener on one would squat the port a host-side login tool expects to
-  # bind itself.
-  # Each guestIP line is load-bearing, as for the UDP rule below.
+  # First match wins, onto the host's 127.0.0.1 only. First the OAuth callback ports of common
+  # CLIs: a mirror would squat what a host login binds. Without both guestIP lines a rule misses
+  # listeners on 0.0.0.0 and ::.
   - proto: tcp
     guestIP: 0.0.0.0
     guestIPMustBeZero: false
@@ -84,33 +65,17 @@ portForwards:
     guestPortRange: [18000, 18000]
     ignore: true
 
-  # Mirror guest TCP listeners onto the host's 127.0.0.1 for the unprivileged
-  # dev ports only, below the macOS ephemeral range (49152). Same port on both
-  # sides; guestIP and hostIP stay at lima's loopback defaults.
+  # Dev ports, below the macOS ephemeral range.
   - guestPortRange: [1024, 49151]
     proto: tcp
 
-  # Forward no guest UDP listener to the host. Lima mirrors every guest
-  # listener onto the host's localhost, and nothing here needs a UDP one: the
-  # secrets are unix sockets. The mirror only collides or intercepts.
-  # tailscaled's UDP 41641 loses to a host's own Tailscale, if it runs one, which holds that
-  # port ("failed to listen udp: 127.0.0.1:41641: address already in use"), and
-  # port 68 would intercept the host's DHCP packets, which is an
-  # issue with NixOS that other distros do not show
-  # (https://github.com/nixos-lima/nixos-lima/issues/50).
-  # Both guestIP lines are load-bearing. Lima skips an ignore rule for a
-  # listener bound to 0.0.0.0 or :: unless the rule's guestIP is unspecified
-  # too, and treats guestIP 0.0.0.0 as an exact match unless guestIPMustBeZero
-  # is false. Without them the rule (default guestIP 127.0.0.1) matches only
-  # loopback listeners.
+  # No guest UDP: it only collides (tailscaled) or intercepts (DHCP, lima issue nixos-lima#50).
   - proto: udp
     guestIP: 0.0.0.0
     guestIPMustBeZero: false
     ignore: true
 
-  # Everything else over TCP (ports below 1024 and above 49151) is ignored.
-  # Lima's own default rule would mirror it, ports below 1024 included.
-  # Same guestIP lines as the UDP rule above.
+  # Else lima's default rule mirrors the other ports.
   - proto: tcp
     guestIP: 0.0.0.0
     guestIPMustBeZero: false

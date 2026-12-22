@@ -1,356 +1,324 @@
-"""Behaviour of nix/display/yolobox-screen-record.sh, run for real under bash.
+"""Behaviour of nix/display/yolobox-screen-record.sh, run for real under bash,
+with a fake `ffmpeg` and a fake systemd (`systemd-run`, `systemctl`,
+`systemd-notify`) ahead on PATH (see ShellCase).
 
-It runs under shell_harness.ShellCase with a fake `ffmpeg` ahead of the
-system tools. Like the real one, it writes a progress block to its `-progress pipe:N`
-once it records and then idles until SIGINT, or it fails first, as $FAKE_FFMPEG
-tells it. The pid file lives in a scratch HOME.
-
-The tests read /proc/<pid>/stat and the kernel's boot_id, which only Linux
-has, and wait for the recorder's wrapper on a pidfd (`os.pidfd_open`); the
-script is for the guest, so they skip elsewhere. Tools whose absence skips
-tests: util-linux `flock`.
+The fake systemd runs the unit's command under a supervisor process and keeps
+the unit as a JSON file: Type=notify readiness, KillSignal, SuccessExitStatus
+and the unload of a unit that stopped cleanly. The supervisor holds the write
+end of `<unit>.alive`, so a reader sees EOF when the unit's process is done.
 """
 
-import ctypes
 import os
 import select
-import signal
-import subprocess
 import sys
 import unittest
 from pathlib import Path
 
-from shell_harness import BASH, REPO, ShellCase, needs_tool
+from shell_harness import REPO, ShellCase
 
 SCRIPT = REPO / "nix" / "display" / "yolobox-screen-record.sh"
+UNIT = "yolobox-screen-record.service"
 
-# Python, not sh: a background job of a non-interactive shell starts with SIGINT
-# ignored, and an ignored signal cannot be trapped in sh. Real ffmpeg installs
-# its own handler, as this does, and exits 255 on SIGINT.
-# $FAKE_FFMPEG is `record`, `fail`, `noisy` (records, but logs an error),
-# `crash` (records, then exits 3 once a line arrives on the fifo
-# $FAKE_FFMPEG_CONTROL) or `await` (reads one of the others from that fifo
-# first).
+FAKE_SYSTEMD = """#!%s
+import json, os, signal, subprocess, sys, threading
+units = os.environ["FAKE_UNITS"]
+tool = os.path.basename(sys.argv[0])
+
+def path(unit, suffix):
+    return os.path.join(units, unit.replace(".service", "") + suffix)
+
+def load(unit):
+    try:
+        with open(path(unit, ".json")) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {"SubState": "dead", "ActiveState": "inactive", "Result": "success",
+                "ExecMainStatus": "0", "Description": unit}
+
+def save(unit, state):
+    with open(path(unit, ".tmp"), "w") as f:
+        json.dump(state, f)
+    os.replace(path(unit, ".tmp"), path(unit, ".json"))
+
+def ended(state, sub, result, status):
+    state.update(SubState=sub, Result=result, ExecMainStatus=str(status),
+                 ActiveState="failed" if sub == "failed" else "active")
+    return state
+
+def supervise(unit, report, options, command):
+    alive = os.open(path(unit, ".alive"), os.O_RDWR)
+    events, events_w = os.pipe()
+    notify = path(unit, ".notify")
+    if not os.path.exists(notify):
+        os.mkfifo(notify)
+    notified = os.open(notify, os.O_RDWR)
+    with open(options["StandardError"][len("append:"):], "a") as log:
+        child = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=log,
+                                 env=dict(os.environ, NOTIFY_FIFO=notify),
+                                 start_new_session=True)
+    threading.Thread(target=lambda: (child.wait(), os.write(events_w, b"x")),
+                     daemon=True).start()
+    state = {"Description": options["Description"], "pid": child.pid,
+             "KillSignal": options.get("KillSignal", "SIGTERM")}
+    import select
+    ready = select.select([notified, events], [], [])[0]
+    if notified in ready:
+        os.read(notified, 64)
+        save(unit, dict(state, SubState="running", ActiveState="active",
+                        Result="success", ExecMainStatus="0"))
+        os.write(report, b"0")
+        os.close(report)
+    child.wait()
+    code = child.returncode
+    status = abs(code)
+    good = str(code) in ("0", options.get("SuccessExitStatus"))
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+    if notified not in ready:
+        save(unit, ended(state, "failed", "protocol", status))
+        os.write(report, b"1")
+    elif os.path.exists(path(unit, ".timeout")):
+        save(unit, ended(state, "failed", "timeout", status))
+    elif not good:
+        save(unit, ended(state, "failed", "exit-code", status))
+    elif os.path.exists(path(unit, ".stopping")):
+        os.remove(path(unit, ".json"))
+    else:
+        save(unit, ended(state, "exited", "success", status))
+
+def run(args):
+    options, env = {}, dict(os.environ)
+    while args[0] != "--":
+        arg = args.pop(0)
+        if arg == "-p":
+            key, _, value = args.pop(0).partition("=")
+            options[key] = value
+        elif arg.startswith("--setenv="):
+            key, _, value = arg[len("--setenv="):].partition("=")
+            env[key] = value
+        elif arg.startswith("--unit="):
+            unit = arg[len("--unit="):] + ".service"
+        elif arg.startswith("--description="):
+            options["Description"] = arg[len("--description="):]
+    if os.path.exists(path(unit, ".json")):
+        sys.exit("Failed to start transient service unit: Unit %%s already exists." %% unit)
+    for suffix in (".stopping", ".timeout", ".alive"):
+        if os.path.exists(path(unit, suffix)):
+            os.remove(path(unit, suffix))
+    os.mkfifo(path(unit, ".alive"))
+    report, report_w = os.pipe()
+    if os.fork() == 0:
+        os.setsid()
+        os.close(report)
+        null = os.open(os.devnull, os.O_RDWR)
+        for fd in (0, 1, 2):
+            os.dup2(null, fd)
+        os.environ.update(env)
+        supervise(unit, report_w, options, args[1:])
+        os._exit(0)
+    os.close(report_w)
+    sys.exit(int(os.read(report, 1) or b"1"))
+
+def stop(unit):
+    state = load(unit)
+    if state["SubState"] == "dead":
+        print("Failed to stop %%s: Unit %%s not loaded." %% (unit, unit), file=sys.stderr)
+        sys.exit(5)
+    if state["SubState"] == "exited":
+        os.remove(path(unit, ".json"))
+    if state["SubState"] != "running":
+        return
+    alive = os.open(path(unit, ".alive"), os.O_RDONLY | os.O_NONBLOCK)
+    open(path(unit, ".stopping"), "w").close()
+    number = getattr(signal, state["KillSignal"])
+    if os.environ.get("FAKE_STOP_TIMES_OUT"):
+        open(path(unit, ".timeout"), "w").close()
+        number = signal.SIGKILL
+    os.kill(state["pid"], number)
+    import select
+    select.select([alive], [], [])
+
+if tool == "systemd-run":
+    run(sys.argv[1:])
+elif tool == "systemd-notify":
+    with open(os.environ["NOTIFY_FIFO"], "w") as f:
+        f.write("READY=1")
+else:
+    verb = sys.argv[2]
+    if verb == "show":
+        key = sys.argv[sys.argv.index("-p") + 1]
+        stale = os.environ.get("FAKE_STALE_SHOW")
+        if stale and key == "SubState" and not os.path.exists(stale):
+            open(stale, "w").close()
+            print("dead")
+        else:
+            print(load(sys.argv[-1])[key])
+    elif verb == "stop":
+        stop(sys.argv[-1])
+    elif verb == "reset-failed":
+        os.remove(path(sys.argv[-1], ".json"))
+""" % (sys.executable,)
+
+# $FAKE_FFMPEG is `record`, `fail`, `noisy` (records, logs an error), `crash`
+# or `quit` (records, then exits 3 or 255 once a line arrives on
+# $FAKE_FFMPEG_CONTROL).
 FAKE_FFMPEG = """#!%s
-import os
-import signal
-import sys
-
+import os, signal, sys
 signal.signal(signal.SIGINT, lambda *_: sys.exit(255))
 mode = os.environ["FAKE_FFMPEG"]
-if mode == "await":
-    with open(os.environ["FAKE_FFMPEG_CONTROL"]) as control:
-        mode = control.readline().strip()
 if mode == "fail":
     sys.exit("boom: cannot open display")
 url = sys.argv[sys.argv.index("-progress") + 1]
 os.write(int(url[len("pipe:"):]), b"frame=0\\nprogress=continue\\n")
 if mode == "noisy":
     print("x11grab: lost the display", file=sys.stderr, flush=True)
-if mode == "crash":
+if mode in ("crash", "quit"):
     with open(os.environ["FAKE_FFMPEG_CONTROL"]) as control:
         control.readline()
-    sys.exit(3)
+    sys.exit(3 if mode == "crash" else 255)
 signal.pause()
 """ % (sys.executable,)
 
-# util-linux waitpid's `--exited --timeout SECONDS PID`, on a pidfd: exit 0
-# when PID has exited (or is gone), 3 when the timeout expires.
-FAKE_WAITPID = """#!%s
-import os
-import select
-import sys
 
-timeout = float(sys.argv[sys.argv.index("--timeout") + 1])
-try:
-    fd = os.pidfd_open(int(sys.argv[-1]))
-except ProcessLookupError:
-    sys.exit(0)
-sys.exit(0 if select.select([fd], [], [], timeout)[0] else 3)
-""" % (sys.executable,)
-
-# Answers like util-linux waitpid when its --timeout expires.
-FAKE_WAITPID_TIMES_OUT = "#!/bin/sh\nexit 3\n"
-
-PR_SET_CHILD_SUBREAPER = 36
-
-
-BOOT_ID = Path("/proc/sys/kernel/random/boot_id")
-
-
-def starttime_of(pid):
-    """Field 22 of /proc/<pid>/stat, the identity the script records."""
-    stat = Path("/proc/%d/stat" % pid).read_text()
-    return stat[stat.rindex(")") + 2 :].split()[19]
-
-
-@unittest.skipUnless(BOOT_ID.exists(), "needs /proc/<pid>/stat and boot_id")
-@unittest.skipUnless(hasattr(os, "pidfd_open"), "needs os.pidfd_open")
-@needs_tool("flock", why="needs util-linux flock")
 class TestScreenRecord(ShellCase):
     timeout = 30
 
     def setUp(self):
         super().setUp()
-        self.home = self.tmp / "home"
-        self.home.mkdir()
         self.artifacts = self.tmp / "artifacts"
-        self.fake("ffmpeg", FAKE_FFMPEG)
-        self.fake("waitpid", FAKE_WAITPID)
-        self.fake("date", "#!/bin/sh\necho 20260101-000000\n")
-        self.pid_file = self.home / ".local" / "state" / "yolobox" / "screen-record.pid"
         self.control = self.tmp / "control"
+        self.units = self.tmp / "units"
+        self.units.mkdir()
+        for tool in ("systemd-run", "systemctl", "systemd-notify"):
+            self.fake(tool, FAKE_SYSTEMD)
+        self.fake("ffmpeg", FAKE_FFMPEG)
+        self.fake("date", "#!/bin/sh\necho 20260101-000000\n")
         self.env.update(
-            HOME=str(self.home),
+            HOME=str(self.tmp / "home"),
             YOLOBOX_ARTIFACTS=str(self.artifacts),
             DISPLAY=":0",
             FAKE_FFMPEG="record",
             FAKE_FFMPEG_CONTROL=str(self.control),
+            FAKE_UNITS=str(self.units),
         )
+        self.addCleanup(self.run_script, "stop")
 
     def run_script(self, *args):
         return self.run_bash(SCRIPT, *args)
 
-    def assert_start_reports_the_failure(self, started):
-        self.assertEqual(started.returncode, 1, started.stderr)
-        self.assertIn("before it started recording", started.stderr)
-        self.assertIn("boom: cannot open display", started.stderr)
-        self.assertEqual(started.stdout, "")
-        self.assertFalse(self.pid_file.exists())
+    def start(self):
+        started = self.run_script("start")
+        self.assertExit(started, 0)
+        return started
 
-    def bystander(self):
-        """A live process that is not an ffmpeg, as a reused pid would be."""
-        proc = subprocess.Popen(["sleep", "60"])
-        self.addCleanup(proc.wait)
-        self.addCleanup(proc.kill)
-        return proc
-
-    def write_pid_file(self, pid, start=None, boot=None):
-        """A pid file for `pid`, by default with its true identity."""
-        self.pid_file.parent.mkdir(parents=True, exist_ok=True)
-        self.pid_file.write_text(
-            "pid=%d\nstart=%s\nboot=%s\nwrapper=%d\nout=%s\n"
-            % (
-                pid,
-                starttime_of(pid) if start is None else start,
-                BOOT_ID.read_text().strip() if boot is None else boot,
-                pid,
-                self.artifacts / "old.mp4",
-            )
+    def end_on_its_own(self):
+        """Releases a `crash` or `quit` ffmpeg and waits for the unit to be done."""
+        alive = os.open(
+            self.units / "yolobox-screen-record.alive", os.O_RDONLY | os.O_NONBLOCK
         )
-
-    def pid_file_field(self, key):
-        for line in self.pid_file.read_text().splitlines():
-            if line.startswith(key + "="):
-                return line[len(key) + 1 :]
-        self.fail("no %s= line in the pid file:\n%s" % (key, self.pid_file.read_text()))
-
-    def kill_recorder(self):
-        """End the recording `start` left behind, wrapper included.
-
-        The wrapper writes ffmpeg's status into the state directory once
-        ffmpeg is gone, so the scratch HOME must outlive the wrapper: a file
-        appearing in a directory that rmtree is emptying ends the cleanup
-        with ENOTEMPTY.
-        """
-        if not self.pid_file.exists():
-            return
-        try:
-            os.kill(int(self.pid_file_field("pid")), signal.SIGKILL)
-        except ProcessLookupError:
-            pass  # already stopped
-        self.await_exit(int(self.pid_file_field("wrapper")))
-
-    def await_exit(self, pid):
-        """Block until `pid`, which is nobody's child here, has exited."""
-        try:
-            fd = os.pidfd_open(pid)
-        except ProcessLookupError:
-            return  # exited and reaped
-        try:
-            select.select([fd], [], [])
-        finally:
-            os.close(fd)
-
-    def adopt_orphans(self):
-        """Make this process the reaper of the recorder `start` leaves behind.
-
-        The recorder outlives `start`, so something must reap it once it
-        exits. On a box that is systemd. Here the test does, so that the
-        recorder stays a zombie the test can find once it exited.
-        """
-        libc = ctypes.CDLL(None, use_errno=True)
-        self.assertEqual(libc.prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0), 0)
-        self.addCleanup(libc.prctl, PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0)
-
-    def test_stop_ends_the_recording_it_started_and_prints_the_file(self):
-        self.adopt_orphans()
-        self.addCleanup(self.kill_recorder)
-        started = self.run_script("start")
-        self.assertEqual(started.returncode, 0, started.stderr)
-        wrapper = int(self.pid_file_field("wrapper"))
-        stopped = self.run_script("stop")
-        self.assertEqual(stopped.returncode, 0, stopped.stderr)
-        self.assertEqual(stopped.stdout, started.stdout)
-        self.assertEqual(stopped.stderr, "")
-        self.assertFalse(self.pid_file.exists())
-        self.assertEqual(
-            os.waitpid(wrapper, os.WNOHANG)[0],
-            wrapper,
-            "stop returned before the recorder's wrapper exited",
-        )
-
-    def test_stop_fails_when_ffmpeg_logged_an_error_and_still_prints_the_file(self):
-        self.addCleanup(self.kill_recorder)
-        self.env["FAKE_FFMPEG"] = "noisy"
-        started = self.run_script("start")
-        self.assertEqual(started.returncode, 0, started.stderr)
-        stopped = self.run_script("stop")
-        self.assertEqual(stopped.returncode, 1, stopped.stderr)
-        self.assertEqual(stopped.stdout, started.stdout)
-        self.assertIn("may be incomplete", stopped.stderr)
-        self.assertIn("x11grab: lost the display", stopped.stderr)
-        self.assertFalse(self.pid_file.exists())
-
-    def test_stop_reports_a_recording_that_died_on_its_own_with_its_status(self):
-        os.mkfifo(self.control)
-        self.env["FAKE_FFMPEG"] = "crash"
-        started = self.run_script("start")
-        self.assertEqual(started.returncode, 0, started.stderr)
-        # Opening a fifo for writing waits for its reader: the fake is running.
+        self.addCleanup(os.close, alive)
         with open(self.control, "w") as control:
             control.write("die\n")
-        status_file = self.pid_file.with_name("screen-record.status")
-        # The wrapper writes the status once it has reaped ffmpeg, then exits.
-        self.await_exit(int(self.pid_file_field("wrapper")))
-        self.assertEqual(status_file.read_text(), "3\n")
-        stopped = self.run_script("stop")
-        self.assertEqual(stopped.returncode, 1, stopped.stderr)
-        self.assertEqual(stopped.stdout, started.stdout)
-        self.assertIn("already ended on its own", stopped.stderr)
-        self.assertIn("status 3", stopped.stderr)
-        self.assertFalse(self.pid_file.exists())
-        self.assertFalse(status_file.exists())
+        self.assertTrue(select.select([alive], [], [], self.timeout)[0])
 
-    def test_start_fails_at_once_when_the_artifacts_directory_is_read_only(self):
-        """It used to hang: ffmpeg died at its redirections before opening the
-        progress fifo, and start waited on the fifo forever."""
+    def stop_fails(self, started, *says):
+        """`stop` fails saying `says`, and still prints the file `start` named."""
+        stopped = self.run_script("stop")
+        self.assertEqual((stopped.returncode, stopped.stdout), (1, started.stdout))
+        for said in says:
+            self.assertIn(said, stopped.stderr)
+
+    def test_stop_ends_the_one_recording_and_a_second_start_leaves_it(self):
+        started = self.start()
+        self.assertEqual(Path(started.stdout.strip()).parent, self.artifacts)
+        # The second time `systemctl` answers stale once: the loser of a race for
+        # the unit must leave the winner recording.
+        for stale in ("", str(self.tmp / "stale")):
+            with self.subTest(stale=bool(stale)):
+                self.env["FAKE_STALE_SHOW"] = stale
+                again = self.run_script("start")
+                self.assertEqual((again.returncode, again.stdout), (1, ""))
+                self.assertIn("already recording", again.stderr)
+        stopped = self.run_script("stop")
+        self.assertEqual((stopped.returncode, stopped.stderr), (0, ""))
+        self.assertEqual(stopped.stdout, started.stdout)
+        self.start()
+
+    def test_stop_fails_when_ffmpeg_logged_an_error(self):
+        self.env["FAKE_FFMPEG"] = "noisy"
+        self.stop_fails(self.start(), "x11grab: lost the display")
+
+    def test_stop_that_times_out_says_the_recording_may_be_incomplete(self):
+        started = self.start()
+        self.env["FAKE_STOP_TIMES_OUT"] = "1"
+        self.stop_fails(started, "timeout")
+
+    def test_stop_reports_a_recording_that_ended_on_its_own(self):
+        os.mkfifo(self.control)
+        for mode, said in (("crash", "status 3"), ("quit", "already ended")):
+            with self.subTest(mode=mode):
+                self.env["FAKE_FFMPEG"] = mode
+                started = self.start()
+                self.end_on_its_own()
+                self.stop_fails(started, "already ended", said)
+                self.assertIn("not recording", self.run_script("stop").stderr)
+
+    def test_an_ffmpeg_that_fails_before_it_records_is_reported_with_its_log(self):
+        self.env["FAKE_FFMPEG"] = "fail"
+        started = self.run_script("start")
+        self.assertEqual((started.returncode, started.stdout), (1, ""))
+        self.assertIn("status 1", started.stderr)
+        self.assertIn("boom: cannot open display", started.stderr)
+        self.env["FAKE_FFMPEG"] = "record"
+        self.start()
+
+    def test_start_refuses_an_artifacts_directory_it_cannot_write_to(self):
         self.artifacts.mkdir()
         self.artifacts.chmod(0o555)
         self.addCleanup(self.artifacts.chmod, 0o755)
         started = self.run_script("start")
-        self.assertEqual(started.returncode, 1, started.stderr)
-        self.assertIn("cannot write to %s" % self.artifacts, started.stderr)
-        self.assertEqual(started.stdout, "")
-        self.assertFalse(self.pid_file.exists())
+        self.assertEqual((started.returncode, started.stdout), (1, ""))
+        self.assertIn(str(self.artifacts), started.stderr)
 
-    def test_a_recording_started_in_the_same_second_as_another_gets_its_own_name(
-        self,
-    ):
-        """`date` always says 20260101-000000, so the names taken are the same
-        whatever the clock does: a video, and a log whose video is gone."""
-        self.addCleanup(self.kill_recorder)
+    def test_a_relative_artifacts_directory_is_the_callers(self):
+        self.env["YOLOBOX_ARTIFACTS"] = os.path.relpath(self.artifacts)
+        out = Path(self.start().stdout.strip())
+        self.assertTrue(out.is_absolute(), out)
+        self.assertEqual(out.parent.resolve(), self.artifacts.resolve())
+
+    def test_a_user_manager_out_of_reach_is_the_error_shown(self):
+        for tool in ("systemctl", "systemd-run"):
+            self.fake(tool, "#!/bin/sh\necho 'no medium found' >&2\nexit 1\n")
+        for command in ("start", "stop"):
+            with self.subTest(command):
+                result = self.run_script(command)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("no medium found", result.stderr)
+                self.assertNotIn("recording", result.stdout + result.stderr)
+
+    def test_a_name_that_is_taken_is_never_overwritten(self):
+        # `date` always says 20260101-000000: a taken name is a video, or a log
+        # whose video is gone.
         self.artifacts.mkdir()
         (self.artifacts / "screen-20260101-000000.mp4").write_text("")
         (self.artifacts / "screen-20260101-000000-2.log").write_text("")
-        started = self.run_script("start")
-        self.assertEqual(started.returncode, 0, started.stderr)
         self.assertEqual(
-            Path(started.stdout.strip()),
+            Path(self.start().stdout.strip()),
             self.artifacts / "screen-20260101-000000-3.mp4",
         )
 
-    def test_start_reports_an_ffmpeg_that_fails_at_once_and_records_nothing(self):
-        self.env["FAKE_FFMPEG"] = "fail"
-        self.assert_start_reports_the_failure(self.run_script("start"))
-
-    def test_start_waits_for_an_ffmpeg_that_fails_before_it_records(self):
-        """However long ffmpeg takes to fail, start waits for its verdict."""
-        os.mkfifo(self.control)
-        self.env["FAKE_FFMPEG"] = "await"
-        start = subprocess.Popen(
-            [*BASH, str(SCRIPT), "start"],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            env=self.env,
-        )
-        self.addCleanup(start.kill)
-        # Opening a fifo for writing waits for its reader, the running fake: a
-        # shell does it, so a script that died early leaves nothing to hang on
-        # but a process to kill.
-        writer = subprocess.Popen(
-            ["sh", "-c", 'echo fail > "$1"', "sh", str(self.control)]
-        )
-        self.addCleanup(writer.wait)
-        self.addCleanup(writer.kill)
-        stdout, stderr = start.communicate(timeout=30)
-        self.assert_start_reports_the_failure(
-            subprocess.CompletedProcess(start.args, start.returncode, stdout, stderr)
-        )
-
-    def test_stop_that_times_out_says_so_and_keeps_the_pid_file(self):
-        self.addCleanup(self.kill_recorder)
-        self.assertEqual(self.run_script("start").returncode, 0)
-        self.fake("waitpid", FAKE_WAITPID_TIMES_OUT)
-        stopped = self.run_script("stop")
-        self.assertEqual(stopped.returncode, 1, stopped.stderr)
-        self.assertRegex(stopped.stderr, r"ffmpeg did not exit within \d+s")
-        self.assertTrue(self.pid_file.exists())
-
-    def test_a_second_start_while_recording_is_refused(self):
-        self.addCleanup(self.kill_recorder)
-        self.assertEqual(self.run_script("start").returncode, 0)
-        again = self.run_script("start")
-        self.assertEqual(again.returncode, 1, again.stderr)
-        self.assertIn("already recording", again.stderr)
-
-    def test_stop_never_signals_a_live_process_that_reused_the_recorders_pid(self):
-        """Same pid, other start time: the kernel handed the pid on."""
-        other = self.bystander()
-        self.write_pid_file(other.pid, start=str(int(starttime_of(other.pid)) - 1))
-        result = self.run_script("stop")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("stale pid file", result.stderr)
-        self.assertIsNone(other.poll(), "stop signalled an unrelated process")
-        self.assertFalse(self.pid_file.exists())
-
-    def test_a_pid_file_from_before_a_reboot_is_stale_whatever_its_pid_runs(self):
-        other = self.bystander()
-        self.write_pid_file(other.pid, boot="00000000-0000-0000-0000-000000000000")
-        result = self.run_script("stop")
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("stale pid file", result.stderr)
-        self.assertIsNone(other.poll(), "stop signalled an unrelated process")
-
-    def test_start_replaces_a_pid_file_naming_a_process_that_reused_the_pid(self):
-        other = self.bystander()
-        self.write_pid_file(other.pid, start=str(int(starttime_of(other.pid)) - 1))
-        self.addCleanup(self.kill_recorder)
-        result = self.run_script("start")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotEqual(self.pid_file_field("pid"), str(other.pid))
-        self.assertIsNone(other.poll())
-
-    def test_a_pid_file_that_is_not_a_number_is_stale(self):
-        for content in ("", "lizard\n", "pid=../self\n", "pid=-1\n", "pid=\n"):
-            with self.subTest(pid_file=content):
-                self.pid_file.parent.mkdir(parents=True, exist_ok=True)
-                self.pid_file.write_text(content)
-                result = self.run_script("stop")
-                self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertIn("stale pid file", result.stderr)
-                self.assertFalse(self.pid_file.exists())
-
-    def test_stop_without_a_pid_file_says_so(self):
-        result = self.run_script("stop")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("no pid file", result.stderr)
-
-    def test_an_unknown_subcommand_prints_usage(self):
-        result = self.run_script("pause")
-        self.assertEqual(result.returncode, 1)
-        self.assertIn("usage", result.stderr)
+    def test_a_bad_command_line_or_a_stop_with_no_recording_is_refused(self):
+        for args, said in (
+            ((), "usage"),
+            (("pause",), "usage"),
+            (("stop",), "not recording"),
+        ):
+            with self.subTest(args=args):
+                result = self.run_script(*args)
+                self.assertExit(result, 1)
+                self.assertIn(said, result.stderr)
 
 
 if __name__ == "__main__":
