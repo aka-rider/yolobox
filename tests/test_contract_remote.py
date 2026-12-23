@@ -2,10 +2,9 @@
 an attach writes, what a refused attach or command leaves behind, the host's
 command each refusal names, and what destroy removes.
 
-The remote box is a record in the fake world (World.remote), with its own
-banner, host key and guest. Each test enters yo through World.run. The contract
-runs on a Mac and on Linux, where the remote box's directory is the one a plain
-box of the host would have.
+The remote box is a host in the fake world (World.remote), with its own banner, host
+key and guest. Each test enters yo through World.run. Its directory is named by the
+address's slug, the same on a Mac and on Linux.
 """
 
 import os
@@ -17,7 +16,12 @@ from world import DISK_SEED, World, host_key_b64
 
 ADDRESS = "ssh://me@box.example.test"
 MOVED = "ssh://me@box.example.test:2222"
+IPV6 = "ssh://me@[2001:db8::1]:2222"
 INSTANCES = os.path.join(".local", "state", "yolobox", "instances")
+# The names those addresses take on this device.
+BOX = "ssh_box.example.test"
+MOVED_BOX = "ssh_box.example.test_2222"
+IPV6_BOX = "ssh_2001-db8--1_2222"
 HOST_YO = "ssh -A HOST yo -m INSTANCE"
 # The directory a plain box of this host takes.
 TAKEN_DIR = {
@@ -30,8 +34,6 @@ BAD_ADDRESSES = [
     ("ssh://me:secret@box.example.test", ""),
     ("ssh://me@box.example.test/path", ""),
     ("ssh://me@box.example.test?x=1", ""),
-    ("ssh://me@[::1]:22", ""),
-    ("ssh://me@192.0.2.7", "DNS name"),
     ("ssh://me@box.example.test:0", ""),
     ("ssh://me@box example.test", ""),
     ("ssh://me@box.example.test\x07", ""),
@@ -41,19 +43,20 @@ BAD_ADDRESSES = [
     ("ssh://me@box..example.test", "DNS name"),
     ("ssh://me@box.-example.test", "DNS name"),
     ("ssh://me@box.%s.test" % ("a" * 64), "DNS name"),
+    ("ssh://me@[fe80::1%25eth0]:2222", "DNS name"),
+    ("ssh://me@[fe80::1%eth0]", "DNS name"),
+    ("ssh://me@[2001:db8::1", ""),
+    ("ssh://me@2001:db8::1", ""),
     ("ssh://agent@box.example.test", ""),
     ("https://box.example.test", ""),
-    ("ssh://me@a--b.example", "usable machine name"),
-    ("ssh://me@yolobox-lima-x.example", "usable machine name"),
-    ("ssh://me@%s.example" % ("a" * 60), "usable machine name"),
-    ("ssh://me@yolobox.example.test", "this host's own box"),
+    ("ssh://me@%s.example" % ("a" * 60), "unix socket path"),
     ("ssh://me@%s.example" % ("k" * 50), "unix socket path"),
 ]
 
 
-def box_file(world, name):
+def box_file(world, name, box=BOX):
     """The text of a file in the remote box's directory, or None."""
-    path = os.path.join(world.home, INSTANCES, "box", name)
+    path = os.path.join(world.home, INSTANCES, box, name)
     if not os.path.exists(path):
         return None
     with open(path) as handle:
@@ -76,8 +79,7 @@ class RemoteContract:
             self.assertIn(fact, result.err, result)
 
     def assert_nothing_written(self, world):
-        """No box state and no record. The lock file a refused command takes is not
-        one."""
+        """No box state. The lock file a refused command takes is not one."""
         self.assertEqual(world.event_log(), [])
         self.assertFalse(os.path.exists(os.path.join(world.home, INSTANCES)))
 
@@ -91,32 +93,58 @@ class RemoteContract:
             self.refused(sized, code=2)
             self.assert_nothing_written(world)
 
-    def test_an_attach_pins_the_key_shows_its_fingerprint_once_and_names_the_box(self):
+    def test_an_attach_pins_the_key_and_shows_its_fingerprint_once(self):
         with World(self.platform) as world:
             world.remote(host="yolobox-box.example.test")
-            address = "ssh://me@yolobox-box.example.test:2222"
+            address = "ssh://me@yolobox-box.example.test"
             first = self.attach(world, address)
             self.assertIn("SHA256:", first.out + first.err)
-            self.assertIn(host_key_b64(DISK_SEED), box_file(world, "known_hosts"))
-            # The later name is the host without its yolobox prefix.
-            for later in (address, "box"):
-                again = self.attach(world, later)
-                self.assertNotIn("SHA256:", again.out + again.err)
+            pinned = box_file(world, "known_hosts", "ssh_yolobox-box.example.test")
+            self.assertIn(host_key_b64(DISK_SEED), pinned)
+            again = self.attach(world, address)
+            self.assertNotIn("SHA256:", again.out + again.err)
 
-    def test_a_name_held_by_another_box_of_this_host_is_refused(self):
+    def test_port_22_and_an_upper_case_host_are_the_same_box(self):
         with World(self.platform) as world:
             world.remote()
-            os.makedirs(os.path.join(world.home, TAKEN_DIR[self.platform]))
-            taken = world.run("-m", ADDRESS, "up")
-            self.refused(taken, "already has a box named box")
-            self.assertIsNone(box_file(world, "remote"))
-            self.assertEqual(world.event_log(), [])
+            first = self.attach(world)
+            self.assertIn("SHA256:", first.out + first.err)
+            for spelling in (
+                "ssh://me@box.example.test:22",
+                "ssh://me@BOX.example.test",
+            ):
+                with self.subTest(spelling=spelling):
+                    again = self.attach(world, spelling)
+                    self.assertNotIn("SHA256:", again.out + again.err)
+            self.assertEqual(os.listdir(os.path.join(world.home, INSTANCES)), [BOX])
+
+    def test_an_ipv6_box_attaches_and_its_hook_quotes_the_address(self):
+        with World(self.platform) as world:
+            world.remote(host="2001:db8::1", port=2222)
+            unattached = world.run("-m", IPV6, "ssh", "true")
+            self.refused(unattached, "attach first", "-m '%s' up" % IPV6)
+            self.attach(world, IPV6)
+            hook = box_file(world, "user.ssh.config", IPV6_BOX)
+            self.assertIn("'%s'" % IPV6, hook)
+            world.remote(host="2001:db8::1", port=2222, reachable=False)
+            result = world.run("_ensure-forwards", IPV6)
+            self.refused(result, "2001:db8::1", "%s status" % HOST_YO)
+            self.assertEqual(len(result.err.strip().splitlines()), 1, result.err)
+
+    def test_a_host_of_a_tailnet_name_length_fits_the_socket_paths(self):
+        host = "yolobox-ops.tail.example.site"
+        with World(self.platform) as world:
+            world.remote(host=host)
+            self.attach(world, "ssh://me@" + host)
+
+    def test_a_local_box_and_a_remote_box_with_the_same_first_label_coexist(self):
         with World(self.platform) as world:
             world.remote()
+            local = os.path.join(world.home, TAKEN_DIR[self.platform])
+            os.makedirs(local)
             self.attach(world)
-            other = world.run("-m", "ssh://me@box.other.test", "destroy", "--yes")
-            self.refused(other, "free the name first: yo -m box destroy --yes")
-            self.assertEqual(box_file(world, "remote"), ADDRESS + "\n")
+            self.assertEqual(os.listdir(local), [])
+            self.assertIsNotNone(box_file(world, "user.ssh.config"))
 
     def test_what_is_no_bootstrapped_box_is_refused_with_nothing_written(self):
         with World(self.platform) as world:
@@ -138,7 +166,9 @@ class RemoteContract:
             self.refused(result, "attach first", "-m %s up" % ADDRESS)
             self.assertEqual(world.steps(), [])
 
-    def test_a_failed_first_attach_keeps_the_name_and_the_same_up_finishes_it(self):
+    def test_a_failed_first_attach_keeps_the_box_attached_and_the_same_up_finishes_it(
+        self,
+    ):
         junk = {"tool": "ssh", "match": "cat /etc/ssh/ssh_host_", "code": 0}
         for fields, fault, fact in (
             ({"agent_login": False}, None, ""),
@@ -154,7 +184,7 @@ class RemoteContract:
                     world.fail(**fault)
                 failed = world.run("-m", ADDRESS, "up")
                 self.refused(failed, fact)
-                self.assertEqual(box_file(world, "remote"), ADDRESS + "\n")
+                self.assertIsNotNone(box_file(world, "user.ssh.config"))
                 if "host_key_lines" in fields:
                     self.assertIsNone(box_file(world, "known_hosts"))
                 before = len(world.event_log())
@@ -165,30 +195,39 @@ class RemoteContract:
                 world.remote()
                 # No other login pins a key, or the next `up` would show no fingerprint.
                 pin = box_file(world, "known_hosts")
-                login = world.run("-m", "box", "ssh", "true")
+                login = world.run("-m", ADDRESS, "ssh", "true")
                 self.assertEqual(box_file(world, "known_hosts"), pin)
                 if pin is None:
-                    self.assertIn("not pinned yet: run yo -m box up", login.err)
+                    self.assertIn(
+                        "not pinned yet: run yo -m %s up" % ADDRESS, login.err
+                    )
                 finished = self.attach(world)
                 said = failed.out + failed.err + finished.out + finished.err
                 self.assertIn("SHA256:", said)
 
-    def test_a_re_attach_replaces_the_record_only_once_the_login_succeeds(self):
+    def test_a_failed_re_attach_keeps_the_box_attached_and_up_works_again(self):
         with World(self.platform) as world:
             world.remote()
             self.attach(world)
-            for fields, address in (
-                ({"agent_login": False}, ADDRESS),
-                ({"agent_login": False}, MOVED),
-                ({"reachable": False}, ADDRESS),
-            ):
-                with self.subTest(fields=fields, address=address):
+            for fields in ({"agent_login": False}, {"reachable": False}):
+                with self.subTest(fields=fields):
                     world.remote(**fields)
-                    self.refused(world.run("-m", address, "up"))
-                    self.assertEqual(box_file(world, "remote"), ADDRESS + "\n")
+                    self.refused(world.run("-m", ADDRESS, "up"))
+                    result = world.run("-m", ADDRESS, "ssh", "true")
+                    self.assertNotIn("attach first", result.err)
             world.remote()
+            self.attach(world)
+
+    def test_an_address_with_another_port_is_another_box(self):
+        with World(self.platform) as world:
+            world.remote()
+            self.attach(world)
+            moved = world.run("-m", MOVED, "ssh", "true")
+            self.refused(moved, "attach first", "-m %s up" % MOVED)
+            self.assertEqual(world.steps(), [])
             self.attach(world, MOVED)
-            self.assertEqual(box_file(world, "remote"), MOVED + "\n")
+            self.assertIsNotNone(box_file(world, "user.ssh.config", MOVED_BOX))
+            self.assertIsNotNone(box_file(world, "user.ssh.config", BOX))
 
     def test_a_host_only_command_names_the_host_remedy_and_changes_nothing(self):
         with World(self.platform) as world:
@@ -206,7 +245,7 @@ class RemoteContract:
             ):
                 with self.subTest(command=command, fields=fields):
                     world.remote(**fields)
-                    result = world.run("-m", "box", *command)
+                    result = world.run("-m", ADDRESS, *command)
                     self.assertNotEqual(result.code, 0, result)
                     self.assertIn(remedy, result.err, result)
                     self.assertEqual(world.steps(), [])
@@ -217,34 +256,17 @@ class RemoteContract:
             world.remote()
             self.attach(world)
             world.remote(reachable=False)
-            result = world.run("_ensure-forwards", "box")
+            result = world.run("_ensure-forwards", ADDRESS)
             self.refused(result, "box.example.test", "%s status" % HOST_YO)
             self.assertEqual(len(result.err.strip().splitlines()), 1, result.err)
-
-    def test_a_record_that_names_another_box_or_is_garbage_is_refused_and_kept(self):
-        with World(self.platform) as world:
-            world.remote()
-            self.attach(world)
-            for text, fact in (
-                ("ssh://me@other.example.test\n", "names the box other"),
-                ("garbage\n", "is not the address of a box"),
-            ):
-                with open(os.path.join(world.home, INSTANCES, "box/remote"), "w") as f:
-                    f.write(text)
-                for command in (("down",), ("destroy", "--yes")):
-                    with self.subTest(text=text, command=command):
-                        result = world.run("-m", "box", *command)
-                        self.refused(result, fact, "delete the directory")
-                        self.assertNotIn("destroy --yes", result.err)
-                        self.assertEqual(box_file(world, "remote"), text)
 
     def test_destroy_removes_only_this_devices_registration(self):
         with World(self.platform) as world:
             world.remote()
             self.attach(world)
-            result = world.run("-m", "box", "destroy", "--yes")
+            result = world.run("-m", ADDRESS, "destroy", "--yes")
             self.assertEqual(result.code, 0, result)
-            self.assertFalse(os.path.exists(os.path.join(world.home, INSTANCES, "box")))
+            self.assertFalse(os.path.exists(os.path.join(world.home, INSTANCES, BOX)))
             for event in ("delete", "stop", "force_stop"):
                 self.assertNotIn(event, world.events)
             self.assertTrue(world.state["remote"]["reachable"])

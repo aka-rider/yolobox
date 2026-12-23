@@ -135,17 +135,17 @@ def hook_launcher() -> str:
 
 
 def hook_command() -> str:
-    # Plain words, never escaped: OpenSSH reads backslashes in a Match exec from
-    # 9.9 on and not before.
+    # Plain words, or single-quoted ones: OpenSSH reads backslashes in a Match exec
+    # from 9.9 on and not before, and shlex never writes one.
     launcher = hook_launcher()
-    for word in (launcher, state.box.name):
-        if not HOOK_PLAIN_RE.fullmatch(word):
-            raise YoError(
-                f"{word!r} cannot hook ssh's config: OpenSSH before 9.9 reads no "
-                "escapes in Match exec, so yo on such a path cannot run there; "
-                "install yo on a path of letters, digits and @%+=:,./_-"
-            )
-    return f"{launcher} {ENSURE_FORWARDS_COMMAND} {state.box.name}; exit 1"
+    if not HOOK_PLAIN_RE.fullmatch(launcher):
+        raise YoError(
+            f"{launcher!r} cannot hook ssh's config: OpenSSH before 9.9 reads no "
+            "escapes in Match exec, so yo on such a path cannot run there; "
+            "install yo on a path of letters, digits and @%+=:,./_-"
+        )
+    machine = shlex.quote(state.box.machine)
+    return f"{launcher} {ENSURE_FORWARDS_COMMAND} {machine}; exit 1"
 
 
 def ensure_forwards_block() -> List[str]:

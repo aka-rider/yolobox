@@ -94,12 +94,16 @@ When `herdr` is on your `PATH`, `yo bootstrap` adds the box to herdr's machine l
 ## A box on another host
 
 ```bash
-yo -m ssh://[user@]hostname[:port] up
+yo -m ssh://[user@]host[:port] up
 ```
 
-The box keeps running on its own host. The host name must be a DNS name, and its first label (without a leading `yolobox-`) becomes the machine name, so later commands are `yo -m <name> ...`. A box as built admits logins only from its own host, so its `/etc/yolobox/local.nix` must first open a way in, for example a mesh VPN. It must also accept your `yolobox-operator` key, as a box on a Linux host does.
+Every command takes the full address: `yo -m ssh://[user@]host[:port] <command>`. The host is a DNS name or an IP address. Write an IPv6 address in brackets, as in `ssh://me@[2001:db8::1]:2222`. Port 22 is the same box as no port.
 
-The first attach prints the fingerprint of each host key it pins. Compare it with `ssh-keygen -lf /etc/ssh/ssh_host_<type>_key.pub` on the box. If an attach fails, run the same `yo up` again, or `yo -m <name> destroy --yes` to forget the box.
+This device names the box `ssh_<host>[_<port>]`, for example `ssh_box.example.test` or `ssh_2001-db8--1_2222`. Herdr shows the box under that name. A bare `ssh` reaches it as `lima-ssh_<host>[_<port>]`. A long address can be too long for the unix sockets yo makes, and then yo refuses it: use a shorter host name.
+
+The box keeps running on its own host. A box as built admits logins only from its own host, so its `/etc/yolobox/local.nix` must first open a way in, for example a mesh VPN. It must also accept your `yolobox-operator` key, as a box on a Linux host does.
+
+The first attach prints the fingerprint of each host key it pins. Compare it with `ssh-keygen -lf /etc/ssh/ssh_host_<type>_key.pub` on the box. If an attach fails, run the same `yo up` again. To forget the box, run `yo -m ssh://[user@]host[:port] destroy --yes`. That removes only this device's registration.
 
 `down`, `bootstrap`, `disk-grow`, `port` and `status` run on the box's own host: `ssh -A HOST yo -m INSTANCE <command>`. A host without 1Password uses the agent you forward with `ssh -A`.
 

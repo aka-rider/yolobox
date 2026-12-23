@@ -77,7 +77,7 @@ class Arguments(CliCase):
     def test_a_name_too_long_for_the_ssh_sockets_is_refused_at_parse_time(self):
         with World("darwin") as world:
             world.home = "/" + "h" * 20
-            room = 104 - len("%s/.lima//ssh-agent.sock" % world.home) - 18
+            room = 104 - len("%s/.lima//agent.sock" % world.home) - 18
             fits = world.run("-m", "x" * room, "status")
             self.assertNotIn(SOCKET, fits.err)
             mark = len(world.argv_log())

@@ -59,29 +59,28 @@ MIN_MEMORY_WHY = (
 
 
 def instance_name(value: str) -> str:
-    """argparse `type=` of -m: a lima instance name or an ssh:// address, whose
-    name makes a hostname and short enough socket paths. Returned as given."""
+    """argparse `type=` of -m: a machine name of this host, or an ssh:// address,
+    which takes the name its slug gives. Either way the unix sockets of its
+    directory must fit. Returned as given."""
     if remote.is_url(value):
         try:
-            name = remote.parse(value).name
+            name = remote.parse(value).slug
         except YoError as refused:
             raise argparse.ArgumentTypeError(refused.message)
-        instances_dir = config.STATE_INSTANCES_DIR
+        directory = state.instance_dir_of(config.STATE_INSTANCES_DIR, name)
     else:
-        name = value
-        instances_dir = driver_for(sys.platform).instances_dir
-    # "lima-x" would take the herdr alias that is the ssh host of the box "x".
-    if (
-        not INSTANCE_NAME_RE.fullmatch(name)
-        or name.startswith("lima-")
-        # The flake matches the same pattern against YOLOBOX_HOSTNAME.
-        or not re.fullmatch(FACTS["hostname_label_re"], state.hostname_for(name))
-    ):
-        raise argparse.ArgumentTypeError(
-            f"{name!r} is not a usable machine name (letters and digits, joined by "
-            "single '-', at most 55 characters, not starting with 'lima-')"
-        )
-    directory = state.instance_dir_of(instances_dir, name)
+        # "lima-x" would take the herdr alias that is the ssh host of the box "x".
+        if (
+            not INSTANCE_NAME_RE.fullmatch(value)
+            or value.startswith("lima-")
+            # The flake matches the same pattern against YOLOBOX_HOSTNAME.
+            or not re.fullmatch(FACTS["hostname_label_re"], state.hostname_for(value))
+        ):
+            raise argparse.ArgumentTypeError(
+                f"{value!r} is not a usable machine name (letters and digits, joined "
+                "by single '-', at most 55 characters, not starting with 'lima-')"
+            )
+        directory = state.instance_dir_of(driver_for(sys.platform).instances_dir, value)
     refusal = state.sockets_refusal(directory, sys.platform)
     if refusal is not None:
         raise argparse.ArgumentTypeError(refusal)
@@ -101,17 +100,14 @@ def driver_for(platform: str) -> LocalDriver:
     raise YoError(f"yo drives the box from macOS or Linux, not {platform!r}")
 
 
-def chosen_box(machine: str) -> Tuple[BoxAccess, str]:
-    """This host's own box, or one on another host by address or recorded name."""
+def chosen_box(machine: str) -> Tuple[BoxAccess, str, str]:
+    """The driver, the name on this device and the -m word of the box `machine`
+    names: this host's own machine, or a box on another host by its address."""
     local = driver_for(sys.platform)
-    if remote.is_url(machine):
-        address = remote.parse(machine)
-    else:
-        address = remote.recorded(machine)
-    if address is None:
-        return local, machine
-    remote.refuse_taken_name(address, local)
-    return RemoteDriver(address, local), address.name
+    if not remote.is_url(machine):
+        return local, machine, machine
+    address = remote.parse(machine)
+    return RemoteDriver(address, local), address.slug, str(address)
 
 
 def gib(what: str, floor: int = 1, why: str = "") -> Callable[[str], int]:
@@ -384,7 +380,7 @@ def add_machine(parser: argparse.ArgumentParser, default: str) -> None:
         default=default,
         help=(
             f"machine to drive (default: {DEFAULT_INSTANCE}), or "
-            "ssh://[user@]hostname[:port] of a box on another host"
+            "ssh://[user@]host[:port] of a box on another host (IPv6 in brackets)"
         ),
     )
 
@@ -497,14 +493,14 @@ def remote_command(
     if args.command in HOST_ONLY_COMMANDS:
         raise remote.host_only(args.command)
     if args.func is not lifecycle.cmd_up:
-        remote.require_attached(box.address)
+        remote.require_attached(box)
         return args.func
     if lifecycle.asked_size(args).asked:
         parser.error(
             "--memory, --disk and --cpus size a box its host runs: give them "
             "to yo up there"
         )
-    return functools.partial(lifecycle.cmd_attach, box.address)
+    return lifecycle.cmd_attach
 
 
 def open_session_services() -> None:
@@ -530,8 +526,8 @@ def main(argv: Sequence[str]) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.needs_driver:
-        box_driver, name = chosen_box(args.machine)
-        state.set_box(box_driver, name)
+        box_driver, name, machine = chosen_box(args.machine)
+        state.set_box(box_driver, name, machine)
         # Before any tool runs: the name reaches the box's cidata and sshd config.
         config.operator_account(state.driver().operator())
         if isinstance(box_driver, RemoteDriver):

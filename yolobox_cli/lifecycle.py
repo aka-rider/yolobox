@@ -20,7 +20,6 @@ from . import (
     herdr,
     proc,
     release,
-    remote,
     sshconfig,
     sshx,
     state,
@@ -731,18 +730,12 @@ def require_answering_box() -> None:
         )
 
 
-def cmd_attach(address: remote.Address, args: argparse.Namespace) -> None:
+def cmd_attach(args: argparse.Namespace) -> None:
     """`yo up` on another host's box. It never starts, unlocks or resizes it."""
     with state.box_lock(wait=True) as held:
-        known = remote.recorded_for(address)
         require_answering_box()
         agent.write_operator_pub(state.driver().op_sock())
-        # A first attach keeps its name even when it fails; a re-attach replaces
-        # a good record only once the new address has let us in.
-        if known is None:
-            remote.record(address)
         try:
             register_box(held)
         except sshx.Unreachable as lost:
             raise not_answering(ui.last_line(lost.said))
-        remote.record(address)

@@ -106,12 +106,17 @@ class VmStatus(NamedTuple):
     reason: str = ""  # OTHER: why yo cannot drive the box, and the way out
 
 
+def bracketed(host: str) -> str:
+    """A host as it takes a port after it: an IPv6 address in brackets."""
+    return f"[{host}]" if ":" in host else host
+
+
 class SshAddress(NamedTuple):
     host: str
     port: int
 
     def __str__(self) -> str:
-        return f"{self.host}:{self.port}"
+        return f"{bracketed(self.host)}:{self.port}"
 
 
 class SshFacts(NamedTuple):

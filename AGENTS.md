@@ -7,7 +7,7 @@ The model, the files, the checks, and facts the code cannot show. Read `CONSTITU
 - `yo` runs on the host. `yolobox-guest` runs in the box and answers the ssh calls of `yo`. A new guest subcommand exists on a box only after a rebuild.
 - The operator has the host account's name, uid 501 and `wheel`. Every coding session runs as `agent`, uid 1000, with no `sudo`.
 - `yo` picks a driver from the host OS: Lima (vz) on macOS, libvirt (`qemu:///system`, passt, sVirt) on Linux. The guest has Lima's address plan on both and is never told which OS runs it. A Linux host runs x86_64 only.
-- A box on another host (`yo -m ssh://...`) has no hypervisor on this device. `cli.chosen_box` decides once which kind it is. `yo up` only attaches to it: it checks the banner, writes `<instance>/remote`, and registers the ssh config, pin, herdr machine and forwards.
+- A box on another host (`yo -m ssh://...`) has no hypervisor on this device. `cli.chosen_box` decides once which kind it is. `yo up` only attaches to it: it checks the banner, writes the ssh config (`<instance>/user.ssh.config`, which marks the box attached), and registers the pin, herdr machine and forwards. The box's name here is `ssh_<host>[_<port>]` (`state.box.name`), and `state.box.machine` is the `-m` word.
 - The instance directory is `~/.lima/<name>` for a Mac's own box, and `~/.local/state/yolobox/instances/<name>` for a libvirt or a remote box.
 - The box's host and every attached device bind the same guest sockets, and the last bind serves. Only `yo up`, `bootstrap` and `disk-grow` cancel a forward before they declare it, so the device that ran one last serves.
 

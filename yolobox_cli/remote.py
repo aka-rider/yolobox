@@ -1,27 +1,22 @@
-"""A box on another host: the address that names it, its record on this device,
+"""A box on another host: the address that names it, the name it has on this device,
 and the driver that stands for it. This device only attaches to it; starting,
 unlocking, resizing and stopping stay on the box's host."""
 
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
-import socket
 import urllib.parse
 from typing import List, NamedTuple, Optional
 
-from . import aws, config, driver, proc, state
-from .config import FILE_MODE_PRIVATE
+from . import aws, config, driver, state
 from .driver import Removal, SshAddress
 from .ui import YoError
 
 SCHEME = "ssh://"
 FORM = SCHEME + "[user@]hostname[:port]"
-# A box named by the host-name convention has this name on its own host too.
-NAME_PREFIX = "yolobox-"
 DEFAULT_SSH_PORT = 22
-# The file in the instance directory that makes it a remote box: its address.
-RECORD = "remote"
 # Labels of up to 63 ASCII letters, digits and inner '-', joined by single dots. Python
 # cannot look up any other name.
 LABEL = r"(?!-)[a-z0-9-]{1,63}(?<!-)"
@@ -31,24 +26,42 @@ HOST_YO = "ssh -A HOST yo -m INSTANCE"
 
 
 class Address(NamedTuple):
-    """The name this device gives the box, and where ssh reaches it (`user` and
-    `port` as the address gave them, None if it did not)."""
+    """Where ssh reaches the box, in normal form: the port is None when the address
+    gives none or 22, and the host is lower case, an IPv6 one compressed."""
 
-    name: str
     user: Optional[str]
     host: str
     port: Optional[int]
 
     def __str__(self) -> str:
-        """The one spelling of the address: what the record holds."""
+        """The one spelling of the address: the -m word that selects the box."""
         user = "" if self.user is None else self.user + "@"
         port = "" if self.port is None else f":{self.port}"
-        return SCHEME + user + self.host + port
+        return SCHEME + user + driver.bracketed(self.host) + port
+
+    @property
+    def slug(self) -> str:
+        """The box's name on this device: its instance directory, herdr alias and
+        `lima-` ssh alias. A local name holds no `_`, so neither takes the other's.
+        Never parsed back."""
+        port = "" if self.port is None else f"_{self.port}"
+        return "ssh_" + self.host.replace(":", "-") + port
 
 
 def is_url(value: str) -> bool:
     """Whether -m names a box by its address; parse does the validation."""
     return value.startswith(SCHEME)
+
+
+def ipv6_host(host: str) -> Optional[str]:
+    """`host` as an IPv6 address in its normal form, None for anything else. A scope
+    (`%eth0`) is no address here: an ssh config expands the `%` in a value."""
+    if "%" in host:
+        return None
+    try:
+        return str(ipaddress.IPv6Address(host))
+    except ValueError:
+        return None
 
 
 def parse(text: str) -> Address:
@@ -77,93 +90,18 @@ def parse(text: str) -> Address:
         except YoError as failure:
             raise refused(failure.message)
     if not DNS_NAME_RE.fullmatch(host):
-        raise refused("the host must be a DNS name")
-    if is_ip_address(host):
-        raise refused("an IP address would give the box no name; use a DNS name")
-    name = host.split(".")[0].removeprefix(NAME_PREFIX)
-    if name == config.DEFAULT_INSTANCE:
-        raise refused(f"it would name the box {name!r}, as this host's own box is")
-    return Address(name, user, host, port)
+        host = ipv6_host(host)
+        if host is None:
+            raise refused("the host must be a DNS name or an IP address")
+    return Address(user, host, None if port == DEFAULT_SSH_PORT else port)
 
 
-def is_ip_address(host: str) -> bool:
-    """Whether the resolver reads `host` as IPv4, in any form inet_aton takes."""
-    try:
-        socket.inet_aton(host)
-    except OSError:
-        return False
-    return True
-
-
-def record_dir(name: str) -> str:
-    return state.instance_dir_of(config.STATE_INSTANCES_DIR, name)
-
-
-def record_path(name: str) -> str:
-    return os.path.join(record_dir(name), RECORD)
-
-
-def recorded(name: str) -> Optional[Address]:
-    """The remote box recorded under `name`, None when `name` is not one."""
-    text = proc.read_text_file(record_path(name))
-    if text is None:
-        return None
-    try:
-        found = parse(text.strip())
-        if found.name != name:
-            raise YoError(f"it holds {found}, which names the box {found.name}")
-    except YoError as refused:
-        # No command can select such a box, so `yo destroy` cannot free its name.
+def require_attached(box: RemoteDriver) -> None:
+    if not box.exists():
         raise YoError(
-            f"the record of {name} ({state.tilde(record_path(name))}) is unusable: "
-            f"{refused.message}; delete the directory {state.tilde(record_dir(name))} "
-            "to forget it"
+            f"{box.address} is not attached on this device; attach first: "
+            f"{state.yo_cmd('up')}"
         )
-    return found
-
-
-def recorded_for(address: Address) -> Optional[Address]:
-    """What is recorded under the name of `address`, refused when it is another
-    host: the pin of the first would fail with no word of why."""
-    held = recorded(address.name)
-    if held is not None and held.host != address.host:
-        raise YoError(
-            f"the name {address.name} is recorded for {held}, and {address} would "
-            "point it at another machine; free the name first: "
-            f"yo -m {address.name} destroy --yes"
-        )
-    return held
-
-
-def record(address: Address) -> None:
-    """Record the box, so that `-m NAME` and the ssh config's hook find it."""
-    proc.private_dir(record_dir(address.name))
-    proc.atomic_write(record_path(address.name), f"{address}\n", FILE_MODE_PRIVATE)
-
-
-def require_attached(address: Address) -> None:
-    if recorded_for(address) != address:
-        raise YoError(
-            f"{address.name} is not attached on this device at this address; attach "
-            f"first: yo -m {address} up"
-        )
-
-
-def refuse_taken_name(address: Address, local: driver.BoxAccess) -> None:
-    """Refuse a remote box named like a box of this host: a record in that box's
-    directory would make it a remote one."""
-    directory = state.instance_dir_of(local.instances_dir, address.name)
-    if not os.path.isdir(directory) or os.path.exists(os.path.join(directory, RECORD)):
-        return
-    refusal = (
-        f"this host already has a box named {address.name} ({state.tilde(directory)}), "
-        f"and {address} would take that name from its host name; use an address whose "
-        "first label differs"
-    )
-    if os.path.exists(record_path(address.name)):
-        forget = state.tilde(record_dir(address.name))
-        refusal += f", or delete the directory {forget} to forget the recorded address"
-    raise YoError(refusal)
 
 
 def host_only(command: str) -> YoError:
@@ -200,7 +138,9 @@ class RemoteDriver(driver.BoxAccess):
         return aws.operator_master_pid()
 
     def exists(self) -> bool:
-        return os.path.exists(state.in_instance(RECORD))
+        """Whether this device has attached the box: the attach writes the ssh config
+        before its first login."""
+        return os.path.exists(state.in_instance(config.USER_SSH_CONFIG))
 
     def listeners(self, port: int) -> None:
         """Nothing here listens for it: first contact is trust on first use."""

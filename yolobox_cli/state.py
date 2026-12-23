@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import os
 import pwd
+import shlex
 from dataclasses import dataclass
 from typing import Iterator, List, Optional
 
@@ -21,7 +22,7 @@ SSH_MUX_TEMP_SUFFIX_LENGTH = len(".") + 16
 
 # Under a box's instance directory, for in_instance().
 OPERATOR_CONTROL_SOCK = "yo-op.sock"  # not ssh.sock: that is Lima's own master
-AGENT_CONTROL_SOCK = "ssh-agent.sock"
+AGENT_CONTROL_SOCK = "agent.sock"
 AWS_BROKER_DIR = "aws-broker"  # one broker per box
 AWS_BROKER_SOCK = AWS_BROKER_DIR + "/guest.sock"  # forwarded into the guest
 AWS_BROKER_LOG = AWS_BROKER_DIR + "/broker.log"  # `.1` holds what it held before
@@ -38,11 +39,12 @@ def hostname_for(name: str) -> str:
 
 @dataclass(frozen=True)
 class Box:
-    """The machine yo drives: a host driver and the machine's name, which is also its
-    herdr alias."""
+    """The machine yo drives: a host driver, the machine's name on this device (also
+    its herdr alias), and the -m word that selects it."""
 
     driver: drivers.BoxAccess
     name: str
+    machine: str
 
     @property
     def vm_name(self) -> str:
@@ -64,9 +66,9 @@ class Box:
 box: Box
 
 
-def set_box(driver: drivers.BoxAccess, name: str) -> None:
+def set_box(driver: drivers.BoxAccess, name: str, machine: str) -> None:
     global box
-    box = Box(driver, name)
+    box = Box(driver, name, machine)
 
 
 def driver() -> drivers.BoxAccess:
@@ -82,7 +84,9 @@ def hypervisor() -> drivers.LocalDriver:
 def yo_cmd(*words: str) -> str:
     """A `yo` command line for a printed remedy. It names the machine when that is
     not the default one."""
-    machine = () if box.name == DEFAULT_INSTANCE else ("-m", box.name)
+    machine = (
+        () if box.machine == DEFAULT_INSTANCE else ("-m", shlex.quote(box.machine))
+    )
     return " ".join(("yo", *machine, *words))
 
 
@@ -153,7 +157,7 @@ def sockets_refusal(directory: str, platform: str) -> Optional[str]:
         f"{longest} plus ssh's temporary suffix is {length} bytes, and a unix socket "
         f"path must be shorter than {limit} on this host: $HOME ({home()}) plus the "
         f"machine name '{os.path.basename(directory)}' is too long for yo's sockets; "
-        "pick a shorter -m name"
+        "use a shorter machine or host name"
     )
 
 
