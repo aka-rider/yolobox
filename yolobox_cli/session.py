@@ -18,7 +18,7 @@ from .ui import YoError
 
 
 def pick_project(query: str) -> str:
-    proc.require_tool("fzf", "brew install fzf")
+    proc.require_tool("fzf", "install it with brew or dnf")
     walk = sshx.on_box(AGENT, [HELPER, "projects"], binary=True)
     if walk.returncode != 0:
         if walk.stderr:
